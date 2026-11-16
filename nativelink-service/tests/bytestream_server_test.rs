@@ -303,7 +303,11 @@ async fn server_and_client_stub(
     let mut rx = UnboundedReceiverStream::new(rx);
 
     let server_spawn = spawn!("grpc_server", async move {
-        let http = auto::Builder::new(Executor);
+        let mut http = auto::Builder::new(Executor);
+        http.http2()
+            .initial_stream_window_size(http_listener.advanced_http.http2_stream_window())
+            .initial_connection_window_size(http_listener.advanced_http.http2_connection_window())
+            .max_concurrent_streams(http_listener.advanced_http.http2_concurrent_streams());
         let mut service = bs_server.into_service();
         // Done in nativelink.rs in real versions
         if http_listener.max_decoding_message_size != 0 {
@@ -3298,5 +3302,132 @@ async fn zstd_stage_timeout_stops_a_progressing_client_and_frees_the_slot()
         .expect("the valid upload must acquire the slot after cleanup")
         .expect("join B")
         .expect("valid upload B must succeed");
+    Ok(())
+}
+
+/// Uses the release's actual hub.json5, copied into `compile_data` by the recipe.
+/// More concurrent uploads than staging slots are essential: the old transport
+/// lets queued streams consume connection credit needed by admitted uploads.
+#[nativelink_test]
+async fn hub_compressed_bytestream_round_trip() -> Result<(), Box<dyn core::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let text = include_str!("data/mono-hub.json5")
+        .replace("${NL_HUB_DATA}", root.path().to_str().unwrap())
+        .replace("${NL_HUB_CAS_LARGE_MAX_BYTES}", "67108864")
+        .replace("${NL_HUB_CLIENT_LISTEN}", "127.0.0.1:0")
+        .replace("${NL_HUB_WORKER_LISTEN}", "127.0.0.1:0")
+        .replace("${NL_HUB_ADMIN_LISTEN}", "127.0.0.1:0");
+    let config: nativelink_config::cas_server::CasConfig = serde_json5::from_str(&text)?;
+    let manager = Arc::new(StoreManager::new());
+    for store in &config.stores {
+        manager.add_store(
+            &store.name,
+            store_factory(&store.spec, &manager, None).await?,
+        )?;
+    }
+    manager.run_post_init().await?;
+    let services = config.servers[0].services.as_ref().unwrap();
+    let compression = RemoteCacheCompressionInstances::from_capabilities_configs(
+        services.capabilities.as_ref().unwrap(),
+    );
+    let server = ByteStreamServer::new(
+        services.bytestream.as_ref().unwrap(),
+        &manager,
+        &compression,
+    )?;
+    let nativelink_config::cas_server::ListenerConfig::Http(listener) =
+        config.servers.into_iter().next().unwrap().listener;
+    let (_server, mut client) = server_and_client_stub(server, listener).await;
+    let uploads = (0u32..32).map(|index| {
+        let mut client = client.clone();
+        async move {
+            let size = if index % 2 == 0 {
+                512 * 1024
+            } else {
+                2 * 1024 * 1024
+            };
+            // Deterministic, poorly compressible bytes fill the shared window.
+            let mut state = u64::from(index) + 1;
+            let raw: Vec<u8> = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[0]
+                })
+                .collect();
+            hub_compressed_upload_and_read(&mut client, index, &raw).await
+        }
+    });
+    tokio::time::timeout(
+        core::time::Duration::from_mins(1),
+        futures::future::try_join_all(uploads),
+    )
+    .await
+    .expect("concurrent compressed uploads must make progress")?;
+    // Single-message compressed uploads, including both sides of the exact
+    // partition boundary. These large logical blobs have tiny wire sizes.
+    for size in [1024, 1_048_575, 1_048_576, 1_048_577] {
+        hub_compressed_upload_and_read(&mut client, 100, &vec![b'x'; size]).await?;
+    }
+    Ok(())
+}
+
+async fn hub_compressed_upload_and_read(
+    client: &mut ByteStreamClient<Channel>,
+    upload: u32,
+    raw: &[u8],
+) -> Result<(), Box<dyn core::error::Error>> {
+    let hash = sha256_hex(raw);
+    let size = raw.len();
+    let compressed = zstd::stream::encode_all(raw, 3)?;
+    // Bazel 9.1 Chunker/ByteStreamUploader: 16 KiB compressed chunks, logical
+    // digest size in the URI, resource_name only on the first request,
+    // compressed offsets, finish_write on the last request, then half-close.
+    let resource =
+        format!("uploads/00000000-0000-0000-0000-{upload:012}/compressed-blobs/zstd/{hash}/{size}");
+    let requests: Vec<_> = compressed
+        .chunks(16 * 1024)
+        .enumerate()
+        .map(|(chunk, data)| WriteRequest {
+            resource_name: if chunk == 0 {
+                resource.clone()
+            } else {
+                String::new()
+            },
+            write_offset: i64::try_from(chunk * 16 * 1024).unwrap(),
+            finish_write: (chunk + 1) * 16 * 1024 >= compressed.len(),
+            data: Bytes::copy_from_slice(data),
+        })
+        .collect();
+    let response = client
+        .write(tokio_stream::iter(requests))
+        .await?
+        .into_inner();
+    assert_eq!(
+        response.committed_size,
+        i64::try_from(compressed.len()).unwrap()
+    );
+    for (kind, expected) in [
+        ("compressed-blobs/zstd", compressed.as_slice()),
+        ("blobs", raw),
+    ] {
+        let mut stream = client
+            .read(ReadRequest {
+                resource_name: format!("{kind}/{hash}/{size}"),
+                read_offset: 0,
+                read_limit: 0,
+            })
+            .await?
+            .into_inner();
+        let mut actual = Vec::new();
+        while let Some(message) = stream.message().await? {
+            actual.extend_from_slice(&message.data);
+        }
+        assert_eq!(
+            actual, expected,
+            "{kind} read must preserve the uploaded representation"
+        );
+    }
     Ok(())
 }

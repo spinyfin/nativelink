@@ -740,8 +740,8 @@ pub struct TlsConfig {
 /// For documentation on what each of these do, see the hyper documentation:
 /// See: <https://docs.rs/hyper/latest/hyper/server/conn/struct.Http.html>
 ///
-/// Note: All of these default to hyper's default values unless otherwise
-/// specified.
+/// Flow-control defaults reserve connection credit for every admitted stream.
+/// Other settings use hyper's defaults unless specified.
 #[derive(Deserialize, Serialize, Debug, Default, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
@@ -808,6 +808,54 @@ pub struct HttpServerConfig {
         deserialize_with = "convert_optional_numeric_with_shellexpand"
     )]
     pub experimental_http2_max_header_list_size: Option<u32>,
+}
+
+impl HttpServerConfig {
+    /// Bound queued DATA per stream while a store waits for admission.
+    pub fn http2_stream_window(&self) -> u32 {
+        self.experimental_http2_initial_stream_window_size
+            .unwrap_or(65_535)
+    }
+
+    /// Keep connection credit available even when all but one stream stop
+    /// reading. Otherwise queued zstd uploads can exhaust shared credit while
+    /// the admitted uploads need that credit to finish and release their slots.
+    /// The default exceeds twice 200 * 65,535 bytes, including headroom for
+    /// HTTP/2's batched `WINDOW_UPDATE` notifications. Explicit overrides must
+    /// keep the connection window above twice streams * stream window too.
+    pub fn http2_connection_window(&self) -> u32 {
+        self.experimental_http2_initial_connection_window_size
+            .unwrap_or(32 * 1024 * 1024)
+    }
+
+    /// Bound the streams sharing the connection receive window. This preserves
+    /// hyper's pinned default while making the flow-control budget explicit.
+    pub fn http2_concurrent_streams(&self) -> u32 {
+        self.experimental_http2_max_concurrent_streams
+            .unwrap_or(200)
+    }
+
+    /// Reject settings that bring back the connection-credit starvation: the
+    /// adaptive window replaces the static budget, and a connection window at
+    /// or below twice streams * stream window cannot cover admitted uploads.
+    pub fn validate_flow_control(&self) -> Result<(), String> {
+        if self.experimental_http2_adaptive_window == Some(true) {
+            return Err("experimental_http2_adaptive_window replaces the static \
+                 flow-control budget and can starve admitted uploads"
+                .to_string());
+        }
+        let streams = u64::from(self.http2_concurrent_streams());
+        let stream_window = u64::from(self.http2_stream_window());
+        let connection_window = u64::from(self.http2_connection_window());
+        let required = 2 * streams * stream_window;
+        if connection_window <= required {
+            return Err(format!(
+                "HTTP/2 connection window {connection_window} must exceed twice \
+                 streams ({streams}) * stream window ({stream_window}) = {required}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug)]

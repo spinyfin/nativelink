@@ -704,20 +704,18 @@ pub async fn build_server(
                     || "Could not convert experimental_http2_max_pending_accept_reset_streams",
                 )?);
         }
-        if let Some(value) = http_config.experimental_http2_initial_stream_window_size {
-            http.http2().initial_stream_window_size(value);
-        }
-        if let Some(value) = http_config.experimental_http2_initial_connection_window_size {
-            http.http2().initial_connection_window_size(value);
-        }
+        http.http2()
+            .initial_stream_window_size(http_config.http2_stream_window())
+            .initial_connection_window_size(http_config.http2_connection_window())
+            .max_concurrent_streams(http_config.http2_concurrent_streams());
+        http_config.validate_flow_control().map_err(|e| {
+            nativelink_error::make_input_err!("Invalid advanced_http flow control: {e}")
+        })?;
         if let Some(value) = http_config.experimental_http2_adaptive_window {
             http.http2().adaptive_window(value);
         }
         if let Some(value) = http_config.experimental_http2_max_frame_size {
             http.http2().max_frame_size(value);
-        }
-        if let Some(value) = http_config.experimental_http2_max_concurrent_streams {
-            http.http2().max_concurrent_streams(value);
         }
         if let Some(value) = http_config.experimental_http2_keep_alive_timeout_s {
             http.http2()

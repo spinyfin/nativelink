@@ -116,6 +116,7 @@ rust_test_suite(
         "@crates//:prost",
         "@crates//:prost-types",
         "@crates//:serde_json",
+        "@crates//:serde_json5",
         "@crates//:sha2",
         "@crates//:tempfile",
         "@crates//:tokio",
