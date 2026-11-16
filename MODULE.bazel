@@ -80,7 +80,10 @@ archive_override(
     module_name = "rules_rust",
     integrity = "sha256-HlMDBHp6cs2qM2B6HiIXUctf4WG/qWKVhm3Kilsmyto=",
     patch_strip = 1,
-    patches = ["//tools:rules_rust-musl-platforms.diff"],
+    patches = [
+        "//tools:rules_rust-musl-platforms.diff",
+        "//tools:rules_rust-toolchain-rust-objcopy.diff",
+    ],
     strip_prefix = "rules_rust-d11dcf615d6eddeb48d524d464563ca06c3b2a98",
     urls = [
         "https://github.com/hermeticbuild/rules_rust/archive/d11dcf615d6eddeb48d524d464563ca06c3b2a98.tar.gz",
