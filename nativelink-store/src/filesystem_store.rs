@@ -286,6 +286,8 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// Returns the actual size of the underlying file on the disk after accounting for filesystem block size.
     fn size_on_disk(&self) -> u64;
 
+    fn set_inserted_at(&mut self, _at: Option<SystemTime>) {}
+
     /// Gets the underlying `EncodedfilePath`.
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
 
@@ -314,6 +316,7 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
 pub struct FileEntryImpl {
     data_size: u64,
+    inserted_at: Option<SystemTime>,
     block_size: u64,
     // We lock around this as it gets rewritten when we move between temp and content types
     encoded_file_path: RwLock<EncodedFilePath>,
@@ -335,6 +338,7 @@ impl FileEntry for FileEntryImpl {
     ) -> Self {
         Self {
             data_size,
+            inserted_at: Some(SystemTime::now()),
             block_size,
             encoded_file_path,
             generation,
@@ -392,7 +396,12 @@ impl FileEntry for FileEntryImpl {
     }
 
     fn data_size_mut(&mut self) -> &mut u64 {
+        self.inserted_at = Some(SystemTime::now());
         &mut self.data_size
+    }
+
+    fn set_inserted_at(&mut self, at: Option<SystemTime>) {
+        self.inserted_at = at;
     }
 
     fn size_on_disk(&self) -> u64 {
@@ -726,6 +735,10 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
 }
 
 impl LenEntry for FileEntryImpl {
+    fn inserted_at(&self) -> Option<SystemTime> {
+        self.inserted_at
+    }
+
     #[inline]
     fn len(&self) -> u64 {
         self.size_on_disk()
@@ -872,6 +885,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         file_type: FileType,
         version: Version,
         atime: SystemTime,
+        mtime: Option<SystemTime>,
         data_size: u64,
         block_size: u64,
         anchor_time: &SystemTime,
@@ -884,7 +898,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             Version::V2 => key_and_generation_from_file_v2(file_name, file_type)?,
         };
 
-        let file_entry = Arc::new(Fe::create(
+        let mut file_entry = Fe::create(
             data_size,
             block_size,
             generation,
@@ -895,7 +909,9 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 generation,
                 version,
             }),
-        ));
+        );
+        file_entry.set_inserted_at(mtime);
+        let file_entry = Arc::new(file_entry);
         let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
             d
         } else {
@@ -912,7 +928,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 key.into_owned().into(),
                 file_entry.clone(),
                 |present_entry, new_entry| present_entry.generation() < new_entry.generation(),
-                i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
+                -i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
             )
             .await;
         if !inserted {
@@ -926,7 +942,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
     async fn read_files(
         folder: Option<&str>,
         shared_context: &SharedContext,
-    ) -> Result<Vec<(String, SystemTime, u64, bool)>, Error> {
+    ) -> Result<Vec<(String, SystemTime, u64, bool, Option<SystemTime>)>, Error> {
         // Note: In Dec 2024 this is for backwards compatibility with the old
         // way files were stored on disk. Previously all files were in a single
         // folder regardless of the StoreKey type. This allows old versions of
@@ -973,11 +989,12 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     .accessed()
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                Result::<(String, SystemTime, u64, bool), Error>::Ok((
+                Result::<(String, SystemTime, u64, bool, Option<SystemTime>), Error>::Ok((
                     file_name,
                     atime,
                     metadata.len(),
                     is_file,
+                    metadata.modified().ok(),
                 ))
             })
             .buffer_unordered(SIMULTANEOUS_METADATA_READS)
@@ -1010,7 +1027,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         let from_path = &shared_context.content_path;
         let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
 
-        for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+        for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
             migrate_file(
                 &OsString::from(format!("{from_path}/{file_name}")),
                 &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -1033,7 +1050,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
             let to_path = format!("{}/{folder}", shared_context.content_path);
 
-            for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+            for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
                 migrate_file(
                     &OsString::from(format!("{from_path}/{file_name}")),
                     &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -1067,13 +1084,14 @@ async fn add_files_to_cache<Fe: FileEntry>(
 
         let mut max_generation = 0;
 
-        for (file_name, atime, data_size, _) in file_infos.into_iter().filter(|x| x.3) {
+        for (file_name, atime, data_size, _, mtime) in file_infos.into_iter().filter(|x| x.3) {
             let result = process_entry(
                 evicting_map,
                 &file_name,
                 file_type,
                 version,
                 atime,
+                mtime,
                 data_size,
                 block_size,
                 anchor_time,
@@ -1971,6 +1989,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             // Due to the evict/remove/replace cycle taking some amount of time, we actually
             // want to drop these
             if check_duplicate_files(&evicting_map, &key, &entry).await? {
+                evicting_map.record_duplicate(&entry, "byte_identical");
                 return Ok(());
             }
 
@@ -2035,6 +2054,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 // A newer upload completed first. Retire our unindexed content
                 // file too, so it cannot leak or reappear after a restart.
                 info!(%key, "Newer generation already emplaced, dropping");
+                evicting_map.record_duplicate(&entry, "generation_race");
                 entry.unref().await;
             }
             Ok(())
