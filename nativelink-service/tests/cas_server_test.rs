@@ -2320,3 +2320,285 @@ async fn batch_update_per_blob_timeout_isolates_siblings() -> Result<(), Box<dyn
     assert_eq!(inner.has(stall_di).await?, None);
     Ok(())
 }
+
+// Count the remote RPCs so an accidental verbatim proxy of compressed batches
+// fails even when the remote happens to support their encoding.
+struct CountingCas {
+    inner: CasServer,
+    updates: Arc<core::sync::atomic::AtomicUsize>,
+    reads: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+#[tonic::async_trait]
+impl ContentAddressableStorage for CountingCas {
+    type GetTreeStream = <CasServer as ContentAddressableStorage>::GetTreeStream;
+    async fn find_missing_blobs(
+        &self,
+        request: Request<FindMissingBlobsRequest>,
+    ) -> Result<
+        tonic::Response<
+            nativelink_proto::build::bazel::remote::execution::v2::FindMissingBlobsResponse,
+        >,
+        tonic::Status,
+    > {
+        self.inner.find_missing_blobs(request).await
+    }
+    async fn batch_update_blobs(
+        &self,
+        request: Request<BatchUpdateBlobsRequest>,
+    ) -> Result<tonic::Response<BatchUpdateBlobsResponse>, tonic::Status> {
+        self.updates.fetch_add(1, Ordering::Relaxed);
+        self.inner.batch_update_blobs(request).await
+    }
+    async fn batch_read_blobs(
+        &self,
+        request: Request<BatchReadBlobsRequest>,
+    ) -> Result<tonic::Response<BatchReadBlobsResponse>, tonic::Status> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.batch_read_blobs(request).await
+    }
+    async fn get_tree(
+        &self,
+        request: Request<GetTreeRequest>,
+    ) -> Result<tonic::Response<Self::GetTreeStream>, tonic::Status> {
+        self.inner.get_tree(request).await
+    }
+    async fn split_blob(
+        &self,
+        request: Request<SplitBlobRequest>,
+    ) -> Result<tonic::Response<SplitBlobResponse>, tonic::Status> {
+        self.inner.split_blob(request).await
+    }
+    async fn splice_blob(
+        &self,
+        request: Request<SpliceBlobRequest>,
+    ) -> Result<
+        tonic::Response<nativelink_proto::build::bazel::remote::execution::v2::SpliceBlobResponse>,
+        tonic::Status,
+    > {
+        self.inner.splice_blob(request).await
+    }
+}
+
+use nativelink_proto::google::bytestream::byte_stream_server::ByteStream;
+
+struct CountingByteStream {
+    inner: nativelink_service::bytestream_server::ByteStreamServer,
+    queries: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+#[tonic::async_trait]
+impl ByteStream for CountingByteStream {
+    type ReadStream =
+        <nativelink_service::bytestream_server::ByteStreamServer as ByteStream>::ReadStream;
+    async fn read(
+        &self,
+        request: Request<nativelink_proto::google::bytestream::ReadRequest>,
+    ) -> Result<tonic::Response<Self::ReadStream>, tonic::Status> {
+        self.inner.read(request).await
+    }
+    async fn write(
+        &self,
+        request: Request<tonic::Streaming<nativelink_proto::google::bytestream::WriteRequest>>,
+    ) -> Result<tonic::Response<nativelink_proto::google::bytestream::WriteResponse>, tonic::Status>
+    {
+        self.inner.write(request).await
+    }
+    async fn query_write_status(
+        &self,
+        _: Request<nativelink_proto::google::bytestream::QueryWriteStatusRequest>,
+    ) -> Result<
+        tonic::Response<nativelink_proto::google::bytestream::QueryWriteStatusResponse>,
+        tonic::Status,
+    > {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        Ok(tonic::Response::new(
+            nativelink_proto::google::bytestream::QueryWriteStatusResponse {
+                committed_size: 123,
+                complete: true,
+            },
+        ))
+    }
+}
+
+fn proxy_bytestream(
+    manager: &StoreManager,
+    enabled: &RemoteCacheCompressionInstances,
+) -> Result<nativelink_service::bytestream_server::ByteStreamServer, Error> {
+    nativelink_service::bytestream_server::ByteStreamServer::new(
+        &[WithInstanceName {
+            instance_name: INSTANCE_NAME.to_string(),
+            config: nativelink_config::cas_server::ByteStreamConfig {
+                cas_store: "main_cas".to_string(),
+                ..Default::default()
+            },
+        }],
+        manager,
+        enabled,
+    )
+}
+
+#[nativelink_test]
+async fn bare_grpc_proxy_routes_identity_and_compressed_batches()
+-> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorageServer;
+    use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
+    use nativelink_service::capabilities_server::CapabilitiesServer;
+    use nativelink_store::grpc_store::GrpcStore;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+
+    for compression in [true, false] {
+        let enabled = RemoteCacheCompressionInstances::from_enabled_instance_names([
+            INSTANCE_NAME.to_string()
+        ]);
+        let disabled = RemoteCacheCompressionInstances::default();
+        let remote_enabled = if compression { &enabled } else { &disabled };
+        let manager = make_store_manager().await?;
+        let updates = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let queries = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let remote = CountingCas {
+            inner: if compression {
+                make_cas_server_with_zstd(&manager)?
+            } else {
+                make_cas_server(&manager)?
+            },
+            updates: updates.clone(),
+            reads: reads.clone(),
+        };
+        let bytestream = CountingByteStream {
+            inner: proxy_bytestream(&manager, remote_enabled)?,
+            queries: queries.clone(),
+        };
+        let capabilities = CapabilitiesServer::new(
+            &[],
+            &std::collections::HashMap::default(),
+            remote_enabled,
+            &[],
+        )
+        .await?;
+        let listener = TcpIncoming::bind("127.0.0.1:0".parse()?)?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let task = nativelink_util::spawn!("bare_grpc_cas_remote", async move {
+            Server::builder()
+                .add_service(ContentAddressableStorageServer::new(remote))
+                .add_service(ByteStreamServer::new(bytestream))
+                .add_service(capabilities.into_service())
+                .serve_with_incoming(listener)
+                .await
+                .unwrap();
+        });
+        let config = serde_json::from_value(serde_json::json!({
+            "instance_name": INSTANCE_NAME, "endpoints": [{"address": endpoint}], "store_type": "cas",
+            "experimental_remote_cache_compression": true, "rpc_timeout_s": 10
+        }))?;
+        let grpc = GrpcStore::new(&config)?;
+        grpc.clone().post_init().await?;
+        assert_eq!(grpc.clone().wire_compression_store().is_some(), compression);
+        let proxy_manager = StoreManager::new();
+        proxy_manager.add_store("main_cas", Store::new(grpc))?;
+        let proxy = make_cas_server_with_zstd(&proxy_manager)?;
+        let raw = Bytes::from(vec![b'x'; 128 * 1024]);
+        let (_, digest) = sha256_digest(&raw);
+        let other = Bytes::from(vec![b'y'; 128 * 1024]);
+        let (_, other_digest) = sha256_digest(&other);
+        let frames = Bytes::from(zstd::stream::encode_all(other.as_ref(), 7)?);
+        // Identity batches must use the remote batch API, including when zstd is negotiated.
+        let identity = batch_update_blobs_request::Request {
+            digest: Some(digest.clone()),
+            data: raw.clone(),
+            compressor: 0,
+        };
+        let response = proxy
+            .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                requests: vec![identity.clone()],
+                digest_function: 1,
+            }))
+            .await?
+            .into_inner();
+        assert_eq!(response.responses[0].status.as_ref().unwrap().code, 0);
+        assert_eq!(updates.load(Ordering::Relaxed), 1);
+        let response = proxy
+            .batch_read_blobs(Request::new(BatchReadBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                digests: vec![digest.clone()],
+                acceptable_compressors: vec![],
+                digest_function: 1,
+            }))
+            .await?
+            .into_inner();
+        assert_eq!(response.responses[0].data, raw);
+        assert_eq!(response.responses[0].compressor, 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        // A mixed batch must go through per-entry decoding/passthrough even if
+        // the remote would have accepted the original request verbatim.
+        let response = proxy
+            .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                requests: vec![
+                    identity,
+                    batch_update_blobs_request::Request {
+                        digest: Some(other_digest.clone()),
+                        data: frames,
+                        compressor: 1,
+                    },
+                ],
+                digest_function: 1,
+            }))
+            .await?
+            .into_inner();
+        assert!(
+            response
+                .responses
+                .iter()
+                .all(|entry| entry.status.as_ref().unwrap().code == 0)
+        );
+        assert_eq!(updates.load(Ordering::Relaxed), 1);
+        let response = proxy
+            .batch_read_blobs(Request::new(BatchReadBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                digests: vec![digest.clone(), other_digest],
+                acceptable_compressors: vec![1],
+                digest_function: 1,
+            }))
+            .await?
+            .into_inner();
+        for entry in response.responses {
+            assert_eq!(entry.status.as_ref().unwrap().code, 0);
+            assert_eq!(entry.compressor, 1);
+            let expected = if entry.digest.as_ref() == Some(&digest) {
+                &raw
+            } else {
+                &other
+            };
+            assert_eq!(
+                zstd::stream::decode_all(entry.data.as_ref())?,
+                expected.as_ref()
+            );
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let proxy = proxy_bytestream(&proxy_manager, &enabled)?;
+        for (encoding, expected_size) in
+            [("blobs", 123), ("compressed-blobs/zstd", digest.size_bytes)]
+        {
+            let response = proxy
+                .query_write_status(Request::new(
+                    nativelink_proto::google::bytestream::QueryWriteStatusRequest {
+                        resource_name: format!(
+                            "{INSTANCE_NAME}/uploads/test/{encoding}/{}/{}",
+                            digest.hash, digest.size_bytes
+                        ),
+                    },
+                ))
+                .await?
+                .into_inner();
+            assert!(response.complete);
+            assert_eq!(response.committed_size, expected_size);
+        }
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        drop(task);
+    }
+    Ok(())
+}

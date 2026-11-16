@@ -936,7 +936,7 @@ impl DirectoryCache {
                     .into_inner();
                 let mut next_page_token = String::new();
                 while let Some(response) = stream
-                    .message()
+                    .try_next()
                     .await
                     .map_err(Error::from)
                     .err_tip(|| "reading GetTree stream in prefetch_tree_protos")?

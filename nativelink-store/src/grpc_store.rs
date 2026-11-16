@@ -48,12 +48,13 @@ use nativelink_util::connection_manager::ConnectionManager;
 use nativelink_util::digest_hasher::{DigestHasherFunc, default_digest_hasher_func};
 use nativelink_util::health_utils::HealthStatusIndicator;
 use nativelink_util::proto_stream_utils::{
-    FirstStream, MAX_WRITE_REQUEST_DATA_BYTES, WriteRequestStreamWrapper, WriteState,
-    WriteStateWrapper,
+    MAX_WRITE_REQUEST_DATA_BYTES, WriteRequestStreamWrapper, WriteState, WriteStateWrapper,
 };
 use nativelink_util::resource_info::ResourceInfo;
 use nativelink_util::retry::{Retrier, RetryResult};
-use nativelink_util::store_trait::{RemoveCallback, StoreDriver, StoreKey, UploadSizeInfo};
+use nativelink_util::store_trait::{
+    RemoveCallback, StoreDriver, StoreKey, UploadSizeInfo, WireCompressionStore,
+};
 use nativelink_util::telemetry::{forward_client_headers, inject_context};
 use nativelink_util::wire_compression::{
     stream_decode_compressed_upload, stream_encode_compressed_upload_from_reader,
@@ -66,8 +67,11 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::sleep;
 use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 use tonic::{Code, IntoRequest, Request, Response, Status, Streaming};
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
+
+#[path = "grpc_store_wire.rs"]
+mod wire;
 
 /// Adds configured static headers, forwards nominated client request headers,
 /// and injects the current OpenTelemetry trace context into an outgoing gRPC
@@ -234,6 +238,11 @@ pub struct GrpcStore {
     #[metric(group = "read_batcher")]
     read_batcher: Option<ReadBatcher>,
     remote_cache_compression_enabled: bool,
+    wire_compression_ready: AtomicBool,
+    remote_compression_unavailable: AtomicBool,
+    capability_endpoints: Vec<tonic::transport::Endpoint>,
+    capability_retry_at: Mutex<Option<tokio::time::Instant>>,
+    capability_probe_slot: Arc<Semaphore>,
     /// Used by the read coalescer to hand a strong reference of this store
     /// to detached dispatcher tasks.
     weak_self: Weak<Self>,
@@ -313,6 +322,11 @@ impl GrpcStore {
                 spec.retry.clone(),
             )
             .with_client("grpc_store"),
+            capability_endpoints: endpoints.clone(),
+            capability_retry_at: Mutex::new(None),
+            capability_probe_slot: Arc::new(Semaphore::new(1)),
+            wire_compression_ready: AtomicBool::new(false),
+            remote_compression_unavailable: AtomicBool::new(false),
             connection_manager: ConnectionManager::new(
                 endpoints,
                 spec.connections_per_endpoint,
@@ -334,7 +348,71 @@ impl GrpcStore {
         }))
     }
 
-    async fn perform_request<F, Fut, R, I>(&self, input: I, mut request: F) -> Result<R, Error>
+    // Reads and metadata RPCs are always bounded, including connection waits.
+    // Preserve the existing zero/disabled write timeout semantics.
+    const fn read_timeout(&self) -> Duration {
+        if self.rpc_timeout.is_zero() {
+            Duration::from_mins(1)
+        } else {
+            self.rpc_timeout
+        }
+    }
+
+    fn write_requests(
+        resource_name: String,
+        reader: Arc<tokio::sync::Mutex<DropCloserReadHalf>>,
+        received: Arc<AtomicU64>,
+        size_info: Option<UploadSizeInfo>,
+    ) -> impl Stream<Item = Result<WriteRequest, Error>> + Send + use<> {
+        Box::pin(unfold(
+            (Bytes::new(), 0i64, false),
+            move |(mut pending, offset, done)| {
+                let reader = reader.clone();
+                let received = received.clone();
+                let resource_name = resource_name.clone();
+                async move {
+                    if done {
+                        return None;
+                    }
+                    if pending.is_empty() {
+                        match reader.lock().await.recv().await {
+                            Ok(data) => {
+                                received.fetch_add(data.len() as u64, Ordering::Relaxed);
+                                pending = data;
+                            }
+                            Err(err) => return Some((Err(err), (pending, offset, true))),
+                        }
+                    }
+                    let data = pending.split_to(pending.len().min(MAX_WRITE_REQUEST_DATA_BYTES));
+                    let done = data.is_empty();
+                    if done
+                        && let Some(size_info) = size_info
+                        && let Err(err) = size_info.validate_size(received.load(Ordering::Relaxed))
+                    {
+                        return Some((Err(err), (pending, offset, true)));
+                    }
+                    let next_offset =
+                        offset.saturating_add(i64::try_from(data.len()).unwrap_or(i64::MAX));
+                    Some((
+                        Ok(WriteRequest {
+                            resource_name,
+                            write_offset: offset,
+                            finish_write: done,
+                            data,
+                        }),
+                        (pending, next_offset, done),
+                    ))
+                }
+            },
+        ))
+    }
+
+    async fn perform_request<F, Fut, R, I>(
+        &self,
+        input: I,
+        timeout: Duration,
+        mut request: F,
+    ) -> Result<R, Error>
     where
         F: FnMut(I) -> Fut + Send + Copy,
         Fut: Future<Output = Result<R, Error>> + Send,
@@ -344,10 +422,20 @@ impl GrpcStore {
         self.retrier
             .retry(unfold(input, move |input| async move {
                 let input_clone = input.clone();
-                Some((
-                    request(input_clone)
+                let result = if timeout.is_zero() {
+                    request(input_clone).await
+                } else {
+                    tokio::time::timeout(timeout, request(input_clone))
                         .await
-                        .map_or_else(RetryResult::Retry, RetryResult::Ok),
+                        .unwrap_or_else(|_| {
+                            Err(make_err!(
+                                Code::DeadlineExceeded,
+                                "GrpcStore RPC deadline exceeded"
+                            ))
+                        })
+                };
+                Some((
+                    result.map_or_else(RetryResult::Retry, RetryResult::Ok),
                     input,
                 ))
             }))
@@ -373,7 +461,7 @@ impl GrpcStore {
         }
 
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!(
@@ -420,21 +508,25 @@ impl GrpcStore {
                 digest_function: request.digest_function,
             };
             let response = self
-                .perform_request(chunk_request, |chunk_request| async move {
-                    let channel = self
-                        .connection_manager
-                        .connection("batch_update_blobs".into())
-                        .await
-                        .err_tip(|| "in batch_update_blobs")?;
-                    ContentAddressableStorageClient::new(channel)
-                        .batch_update_blobs(enrich_request(
-                            Request::new(chunk_request),
-                            &self.headers,
-                            &self.forward_headers,
-                        ))
-                        .await
-                        .err_tip(|| "in GrpcStore::batch_update_blobs")
-                })
+                .perform_request(
+                    chunk_request,
+                    self.rpc_timeout,
+                    |chunk_request| async move {
+                        let channel = self
+                            .connection_manager
+                            .connection("batch_update_blobs".into())
+                            .await
+                            .err_tip(|| "in batch_update_blobs")?;
+                        ContentAddressableStorageClient::new(channel)
+                            .batch_update_blobs(enrich_request(
+                                Request::new(chunk_request),
+                                &self.headers,
+                                &self.forward_headers,
+                            ))
+                            .await
+                            .err_tip(|| "in GrpcStore::batch_update_blobs")
+                    },
+                )
                 .await?;
             responses.extend(response.into_inner().responses);
         }
@@ -453,7 +545,7 @@ impl GrpcStore {
 
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             let channel = self
                 .connection_manager
                 .connection("batch_read_blobs".into())
@@ -685,30 +777,37 @@ impl GrpcStore {
     pub async fn get_tree(
         &self,
         grpc_request: Request<GetTreeRequest>,
-    ) -> Result<Response<Streaming<GetTreeResponse>>, Error> {
+    ) -> Result<Response<impl Stream<Item = Result<GetTreeResponse, Status>> + Send + use<>>, Error>
+    {
         error_if!(
             matches!(self.store_type, nativelink_config::stores::StoreType::Ac),
             "CAS operation on AC store"
         );
-
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
-            let channel = self
-                .connection_manager
-                .connection(format!("get_tree: {:?}", request.root_digest))
-                .await
-                .err_tip(|| "in get_tree")?;
-            ContentAddressableStorageClient::new(channel)
-                .get_tree(enrich_request(
-                    Request::new(request),
-                    &self.headers,
-                    &self.forward_headers,
-                ))
-                .await
-                .err_tip(|| "in GrpcStore::get_tree")
-        })
-        .await
+        let response = self
+            .perform_request(request, self.read_timeout(), |request| async move {
+                let channel = self
+                    .connection_manager
+                    .connection(format!("get_tree: {:?}", request.root_digest))
+                    .await
+                    .err_tip(|| "in get_tree")?;
+                ContentAddressableStorageClient::new(channel)
+                    .get_tree(enrich_request(
+                        Request::new(request),
+                        &self.headers,
+                        &self.forward_headers,
+                    ))
+                    .await
+                    .err_tip(|| "in GrpcStore::get_tree")
+            })
+            .await?;
+        let (metadata, stream, extensions) = response.into_parts();
+        Ok(Response::from_parts(
+            metadata,
+            Self::idle_bounded_stream(stream, self.read_timeout()),
+            extensions,
+        ))
     }
 
     pub async fn split_blob(
@@ -722,7 +821,7 @@ impl GrpcStore {
 
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!("split_blob: {:?}", request.blob_digest))
@@ -751,7 +850,7 @@ impl GrpcStore {
 
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.rpc_timeout, |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!("splice_blob: {:?}", request.blob_digest))
@@ -783,25 +882,50 @@ impl GrpcStore {
         &self,
         request: ReadRequest,
     ) -> Result<impl Stream<Item = Result<ReadResponse, Status>> + use<>, Error> {
-        let channel = self
-            .connection_manager
-            .connection(format!("read_internal: {}", request.resource_name))
-            .await
-            .err_tip(|| "in read_internal")?;
-        let mut response = ByteStreamClient::new(channel)
-            .read(enrich_request(
-                Request::new(request),
-                &self.headers,
-                &self.forward_headers,
-            ))
-            .await
-            .err_tip(|| "in GrpcStore::read")?
-            .into_inner();
-        let first_response = response
-            .message()
-            .await
-            .err_tip(|| "Fetching first chunk in GrpcStore::read()")?;
-        Ok(FirstStream::new(first_response, response))
+        let deadline = tokio::time::Instant::now() + self.read_timeout();
+        let (first_response, response) = tokio::time::timeout_at(deadline, async {
+            let channel = self
+                .connection_manager
+                .connection(format!("read_internal: {}", request.resource_name))
+                .await?;
+            let request =
+                enrich_request(Request::new(request), &self.headers, &self.forward_headers);
+            let mut response = ByteStreamClient::new(channel)
+                .read(request)
+                .await?
+                .into_inner();
+            let first = response.message().await?;
+            Ok::<_, Error>((first, response))
+        })
+        .await
+        .map_err(|_| make_err!(Code::DeadlineExceeded, "GrpcStore read deadline exceeded"))??;
+        // Bound remote stalls without limiting total transfer time or time
+        // spent waiting on a downstream consumer between messages.
+        let idle_timeout = self.read_timeout();
+        let response = first_response.as_ref().map(|_| response);
+        let stream = futures::stream::iter(response)
+            .flat_map(move |stream| Self::idle_bounded_stream(stream, idle_timeout));
+        Ok(futures::stream::iter(first_response.map(Ok)).chain(Box::pin(stream)))
+    }
+
+    fn idle_bounded_stream<T: Message + Default + Send + 'static>(
+        stream: Streaming<T>,
+        idle_timeout: Duration,
+    ) -> impl Stream<Item = Result<T, Status>> + Send + use<T> {
+        Box::pin(unfold(Some(stream), move |stream| async move {
+            let mut stream = stream?;
+            match tokio::time::timeout(idle_timeout, stream.message()).await {
+                Ok(Ok(Some(message))) => Some((Ok(message), Some(stream))),
+                Ok(Ok(None)) => None,
+                Ok(Err(status)) => Some((Err(status), None)),
+                Err(_) => Some((
+                    Err(Status::deadline_exceeded(
+                        "GrpcStore read deadline exceeded",
+                    )),
+                    None,
+                )),
+            }
+        }))
     }
 
     pub async fn read<R>(
@@ -817,7 +941,7 @@ impl GrpcStore {
         );
 
         let request = self.get_read_request(grpc_request.into_request().into_inner())?;
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             self.read_internal(request).await
         })
         .await
@@ -1088,7 +1212,7 @@ impl GrpcStore {
             request.resource_name = request_info.to_string(IS_UPLOAD_TRUE);
         }
 
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!("query_write_status: {}", request.resource_name))
@@ -1112,7 +1236,7 @@ impl GrpcStore {
     ) -> Result<Response<ActionResult>, Error> {
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.read_timeout(), |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!("get_action_result: {:?}", request.action_digest))
@@ -1136,7 +1260,7 @@ impl GrpcStore {
     ) -> Result<Response<ActionResult>, Error> {
         let mut request = grpc_request.into_inner();
         request.instance_name.clone_from(&self.instance_name);
-        self.perform_request(request, |request| async move {
+        self.perform_request(request, self.rpc_timeout, |request| async move {
             let channel = self
                 .connection_manager
                 .connection(format!("update_action_result: {:?}", request.action_digest))
@@ -1255,39 +1379,10 @@ impl GrpcStore {
         // budget on guaranteed-rejected resumes.
         const NON_RESUMABLE: bool = false;
 
-        struct LocalState {
-            resource_name: String,
-            compressed_rx: DropCloserReadHalf,
-            did_error: bool,
-            bytes_received: i64,
-        }
-
-        let mut buf = Uuid::encode_buffer();
-        let uuid = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
-        let resource_name = if self.use_legacy_resource_names {
-            format!(
-                "{}/uploads/{}/compressed-blobs/zstd/{}/{}",
-                self.instance_name,
-                uuid,
-                digest.packed_hash(),
-                digest.size_bytes(),
-            )
-        } else {
-            let digest_function = Context::current()
-                .get::<DigestHasherFunc>()
-                .map_or_else(default_digest_hasher_func, |v| *v)
-                .proto_digest_func()
-                .as_str_name()
-                .to_ascii_lowercase();
-            format!(
-                "{}/uploads/{}/compressed-blobs/zstd/{}/{}/{}",
-                self.instance_name,
-                uuid,
-                digest_function,
-                digest.packed_hash(),
-                digest.size_bytes(),
-            )
-        };
+        let digest_function = Context::current()
+            .get::<DigestHasherFunc>()
+            .map_or_else(default_digest_hasher_func, |value| *value);
+        let resource_name = self.compressed_resource(digest, digest_function, true);
 
         let (compressed_tx, compressed_rx) = make_buf_channel_pair();
         let mut reader = reader;
@@ -1299,41 +1394,12 @@ impl GrpcStore {
             size_info,
         );
 
-        let local_state = LocalState {
+        let stream = Self::write_requests(
             resource_name,
-            compressed_rx,
-            did_error: false,
-            bytes_received: 0,
-        };
-        let stream = Box::pin(unfold(local_state, |mut local_state| async move {
-            if local_state.did_error {
-                error!("GrpcStore::update_compressed() polled stream after error was returned");
-                return None;
-            }
-            let data = match local_state
-                .compressed_rx
-                .recv()
-                .await
-                .err_tip(|| "In GrpcStore::update_compressed()")
-            {
-                Ok(data) => data,
-                Err(err) => {
-                    local_state.did_error = true;
-                    return Some((Err(err), local_state));
-                }
-            };
-            let write_offset = local_state.bytes_received;
-            local_state.bytes_received += data.len().try_into().unwrap_or(i64::MAX);
-            Some((
-                Ok(WriteRequest {
-                    resource_name: local_state.resource_name.clone(),
-                    write_offset,
-                    finish_write: data.is_empty(), // EOF is when no data was polled.
-                    data,
-                }),
-                local_state,
-            ))
-        }));
+            Arc::new(tokio::sync::Mutex::new(compressed_rx)),
+            Arc::new(AtomicU64::new(0)),
+            None,
+        );
 
         // The encoder must be driven concurrently with the RPC: the request
         // stream's first message is the encoder's first output chunk.
@@ -1430,28 +1496,10 @@ impl GrpcStore {
             Pump,
         }
 
-        let resource_name = if self.use_legacy_resource_names {
-            format!(
-                "{}/compressed-blobs/zstd/{}/{}",
-                self.instance_name,
-                digest.packed_hash(),
-                digest.size_bytes(),
-            )
-        } else {
-            let digest_function = Context::current()
-                .get::<DigestHasherFunc>()
-                .map_or_else(default_digest_hasher_func, |v| *v)
-                .proto_digest_func()
-                .as_str_name()
-                .to_ascii_lowercase();
-            format!(
-                "{}/compressed-blobs/zstd/{}/{}/{}",
-                self.instance_name,
-                digest_function,
-                digest.packed_hash(),
-                digest.size_bytes(),
-            )
-        };
+        let digest_function = Context::current()
+            .get::<DigestHasherFunc>()
+            .map_or_else(default_digest_hasher_func, |value| *value);
+        let resource_name = self.compressed_resource(digest, digest_function, false);
 
         let mut stream = match self
             .read_internal(ReadRequest {
@@ -1472,9 +1520,6 @@ impl GrpcStore {
             Err(err) => return Err(err.append("in GrpcStore::get_part_compressed()")),
         };
 
-        let digest_function = Context::current()
-            .get::<DigestHasherFunc>()
-            .map_or_else(default_digest_hasher_func, |v| *v);
         let (mut compressed_tx, compressed_rx) = make_buf_channel_pair();
         let (decoded_tx, mut decoded_rx) = make_buf_channel_pair();
         let decode_fut = stream_decode_compressed_upload(
@@ -1619,8 +1664,15 @@ impl GrpcStore {
 
 #[async_trait]
 impl StoreDriver for GrpcStore {
+    fn wire_compression_store(self: Arc<Self>) -> Option<Arc<dyn WireCompressionStore>> {
+        self.maybe_probe_wire_compression();
+        self.wire_compression_ready
+            .load(Ordering::Acquire)
+            .then_some(self)
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
-        Ok(())
+        self.negotiate_wire_compression().await
     }
 
     // NOTE: This function can only be safely used on CAS stores. AC stores may return a size that
@@ -1707,16 +1759,6 @@ impl StoreDriver for GrpcStore {
     ) -> Result<u64, Error> {
         const NON_RESUMABLE: bool = false;
 
-        struct LocalState {
-            resource_name: String,
-            reader: DropCloserReadHalf,
-            did_error: bool,
-            bytes_received: i64,
-            /// Remainder of a buffer too large to send as one `WriteRequest`.
-            pending: Bytes,
-            size_info: UploadSizeInfo,
-        }
-
         let is_digest_key = matches!(key, StoreKey::Digest(_));
         let mut digest = key.into_digest();
         if matches!(
@@ -1766,7 +1808,9 @@ impl StoreDriver for GrpcStore {
         // Only real digest keys may take the compressed path: for a string key
         // `into_digest()` hashes the key itself, so the remote's mandatory
         // uncompressed-digest verification would reject the upload.
+        self.maybe_probe_wire_compression();
         if self.remote_cache_compression_enabled
+            && !self.remote_compression_unavailable.load(Ordering::Acquire)
             && is_digest_key
             && digest.size_bytes() >= WIRE_COMPRESSION_MIN_SIZE_BYTES
         {
@@ -1810,72 +1854,12 @@ impl StoreDriver for GrpcStore {
         ) {
             return self.update_event(resource_name, reader, digest).await;
         }
-        let local_state = LocalState {
+        let stream = Self::write_requests(
             resource_name,
-            reader,
-            did_error: false,
-            bytes_received: 0,
-            pending: Bytes::new(),
-            size_info,
-        };
-
-        let stream = Box::pin(unfold(local_state, |mut local_state| async move {
-            if local_state.did_error {
-                error!("GrpcStore::update() polled stream after error was returned");
-                return None;
-            }
-            // Drain any remainder before reading more.
-            let data = if local_state.pending.is_empty() {
-                match local_state
-                    .reader
-                    .recv()
-                    .await
-                    .err_tip(|| "In GrpcStore::update()")
-                {
-                    Ok(data) => data,
-                    Err(err) => {
-                        local_state.did_error = true;
-                        return Some((Err(err), local_state));
-                    }
-                }
-            } else {
-                core::mem::take(&mut local_state.pending)
-            };
-
-            // `update_oneshot` writes a whole blob in one go, and a message
-            // over the receiver's decode limit is rejected outright rather
-            // than degrading, so split rather than forwarding it as-is.
-            let data = if data.len() > MAX_WRITE_REQUEST_DATA_BYTES {
-                let rest = data.slice(MAX_WRITE_REQUEST_DATA_BYTES..);
-                local_state.pending = rest;
-                data.slice(..MAX_WRITE_REQUEST_DATA_BYTES)
-            } else {
-                data
-            };
-
-            let write_offset = local_state.bytes_received;
-            local_state.bytes_received += data.len().try_into().unwrap_or(i64::MAX);
-            if data.is_empty()
-                && let Err(err) = local_state
-                    .size_info
-                    .validate_size(u64::try_from(local_state.bytes_received).unwrap_or(u64::MAX))
-            {
-                local_state.did_error = true;
-                return Some((Err(err), local_state));
-            }
-
-            Some((
-                Ok(WriteRequest {
-                    resource_name: local_state.resource_name.clone(),
-                    write_offset,
-                    // EOF is when no data was polled. A split always leaves a
-                    // non-empty remainder, so this cannot fire early.
-                    finish_write: data.is_empty(),
-                    data,
-                }),
-                local_state,
-            ))
-        }));
+            Arc::new(tokio::sync::Mutex::new(reader)),
+            Arc::new(AtomicU64::new(0)),
+            Some(size_info),
+        );
 
         // A store upload cannot replay bytes already consumed from its reader.
         // The upstream may have lost the upload entirely, so replaying just the
@@ -1980,7 +1964,9 @@ impl StoreDriver for GrpcStore {
         }
 
         let mut length = length;
+        self.maybe_probe_wire_compression();
         if self.remote_cache_compression_enabled
+            && !self.remote_compression_unavailable.load(Ordering::Acquire)
             && is_digest_key
             && offset == 0
             && length.is_none_or(|len| len >= digest.size_bytes())

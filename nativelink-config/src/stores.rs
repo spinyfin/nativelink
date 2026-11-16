@@ -1914,14 +1914,20 @@ pub struct GrpcSpec {
     /// Maximum time (seconds) allowed for a single RPC request (e.g. a
     /// `ByteStream.Write` call) before it is cancelled.
     ///
-    /// A value of 0 (the default) disables the per-RPC timeout. Dead
-    /// connections are still detected by the HTTP/2 and TCP keepalive
-    /// mechanisms configured on each endpoint.
+    /// Also bounds read setup (connection, headers and first chunk), each subsequent
+    /// read message wait (including `GetTree`), capability discovery and
+    /// metadata RPCs such as `FindMissingBlobs`, including connection waits.
+    /// Each retry gets a new deadline; the configured retry count remains finite.
+    /// A value of 0 (the default) disables write timeouts (`ByteStream`, `BatchUpdateBlobs`,
+    /// `UpdateActionResult` and `SpliceBlob`); reads and
+    /// metadata calls use a 60-second timeout when this field is zero.
+    /// Progressing reads have no total duration limit; consumer backpressure
+    /// between messages does not count toward the read idle timeout.
     ///
     /// For large uploads (multi-GB), either leave this at 0 or set it
     /// large enough to accommodate the full transfer time.
     ///
-    /// Default: 0 (disabled)
+    /// Default: 0 (writes unlimited; reads and metadata bounded to 60 seconds)
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub rpc_timeout_s: u64,
 

@@ -3431,3 +3431,143 @@ async fn hub_compressed_upload_and_read(
     }
     Ok(())
 }
+
+#[nativelink_test]
+async fn sharded_grpc_compressed_round_trip_and_identity_remote_fallback()
+-> Result<(), Box<dyn core::error::Error>> {
+    use std::collections::HashMap;
+
+    use nativelink_config::stores::{GrpcSpec, ShardConfig, ShardSpec, SizePartitioningSpec};
+    use nativelink_service::capabilities_server::CapabilitiesServer;
+    use nativelink_store::grpc_store::GrpcStore;
+    use nativelink_store::shard_store::ShardStore;
+    use nativelink_store::size_partitioning_store::SizePartitioningStore;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+
+    for compression in [true, false] {
+        let remote_manager = if compression {
+            make_zstd_store_manager().await?
+        } else {
+            make_store_manager().await?
+        };
+        let remote = make_bytestream_server_with_remote_cache_compression(
+            &remote_manager,
+            None,
+            compression,
+        )?;
+        let enabled = if compression {
+            RemoteCacheCompressionInstances::from_enabled_instance_names(
+                [INSTANCE_NAME.to_string()],
+            )
+        } else {
+            RemoteCacheCompressionInstances::default()
+        };
+        let capabilities = CapabilitiesServer::new(&[], &HashMap::default(), &enabled, &[]).await?;
+        let cas = nativelink_service::cas_server::CasServer::new(
+            &[WithInstanceName {
+                instance_name: INSTANCE_NAME.to_string(),
+                config: nativelink_config::cas_server::CasStoreConfig {
+                    cas_store: "main_cas".to_string(),
+                    experimental_chunking: None,
+                },
+            }],
+            &remote_manager,
+            &enabled,
+        )?;
+        let listener = TcpIncoming::bind("127.0.0.1:0".parse()?)?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server_task = spawn!("grpc_wire_remote", async move {
+            Server::builder()
+                .add_service(capabilities.into_service())
+                .add_service(cas.into_service())
+                .add_service(
+                    nativelink_proto::google::bytestream::byte_stream_server::ByteStreamServer::new(
+                        remote,
+                    ),
+                )
+                .serve_with_incoming(listener)
+                .await
+                .unwrap();
+        });
+        let config: GrpcSpec = serde_json::from_value(serde_json::json!({
+            "instance_name": INSTANCE_NAME, "endpoints": [{"address": endpoint}], "store_type": "cas",
+            "experimental_remote_cache_compression": true, "rpc_timeout_s": 10
+        }))?;
+        let grpc = Store::new(GrpcStore::new(&config)?);
+        let memory_spec = StoreSpec::Memory(MemorySpec::default());
+        let shard = Store::new(ShardStore::new(
+            &ShardSpec {
+                stores: vec![ShardConfig {
+                    store: memory_spec.clone(),
+                    weight: None,
+                }],
+            },
+            vec![grpc],
+        )?);
+        let local = make_zstd_store_manager()
+            .await?
+            .get_store("main_cas")
+            .unwrap();
+        let router = Store::new(SizePartitioningStore::new(
+            &SizePartitioningSpec {
+                size: 1,
+                lower_store: memory_spec.clone(),
+                upper_store: memory_spec,
+            },
+            local,
+            shard,
+        ));
+        router.clone().into_inner().post_init().await?;
+        assert_eq!(router.wire_compression_store().is_some(), compression);
+        let manager = StoreManager::new();
+        manager.add_store("main_cas", router)?;
+        let proxy = Arc::new(make_bytestream_server_with_remote_cache_compression(
+            &manager, None, true,
+        )?);
+        let raw = vec![b'x'; 128 * 1024];
+        let hash = sha256_hex(&raw);
+        let mut frames = zstd::stream::encode_all(&raw[..65536], 1)?;
+        frames.extend(zstd::stream::encode_all(&raw[65536..], 7)?);
+        let (tx, upload) = make_stream_and_writer_spawn(proxy.clone(), None);
+        tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+            resource_name: make_compressed_resource_name(
+                "4dcec57e-1389-4ab5-b188-4a59f22ceb63",
+                &hash,
+                raw.len(),
+            ),
+            write_offset: 0,
+            finish_write: true,
+            data: frames.clone().into(),
+        })?))
+        .await?;
+        assert_eq!(
+            upload.await??.into_inner().committed_size,
+            i64::try_from(frames.len())?
+        );
+        let read = read_all_bytes(
+            &proxy,
+            ReadRequest {
+                resource_name: format!(
+                    "{INSTANCE_NAME}/compressed-blobs/zstd/{hash}/{}",
+                    raw.len()
+                ),
+                read_offset: 0,
+                read_limit: 0,
+            },
+        )
+        .await?;
+        if compression {
+            assert_eq!(read, frames);
+        }
+        assert_eq!(zstd::stream::decode_all(read.as_slice())?, raw);
+        let stored = remote_manager
+            .get_store("main_cas")
+            .unwrap()
+            .get_part_unchunked(DigestInfo::try_new(&hash, raw.len())?, 0, None)
+            .await?;
+        assert_eq!(stored.as_ref(), raw.as_slice());
+        drop(server_task);
+    }
+    Ok(())
+}

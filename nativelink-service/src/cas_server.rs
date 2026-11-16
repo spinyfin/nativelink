@@ -355,7 +355,12 @@ impl CasServer {
         // If we are a GrpcStore we shortcut here, as this is a special store.
         // Note: We don't know the digests here, so we try perform a very shallow
         // check to see if it's a grpc store.
-        if let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None) {
+        if request
+            .requests
+            .iter()
+            .all(|entry| entry.compressor == i32::from(compressor::Value::Identity))
+            && let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None)
+        {
             return grpc_store.batch_update_blobs(Request::new(request)).await;
         }
 
@@ -463,7 +468,9 @@ impl CasServer {
         // If we are a GrpcStore we shortcut here, as this is a special store.
         // Note: We don't know the digests here, so we try perform a very shallow
         // check to see if it's a grpc store.
-        if let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None) {
+        if request.acceptable_compressors.is_empty()
+            && let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None)
+        {
             return grpc_store.batch_read_blobs(Request::new(request)).await;
         }
 
