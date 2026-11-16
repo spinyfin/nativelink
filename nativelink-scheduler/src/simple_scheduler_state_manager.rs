@@ -187,16 +187,30 @@ fn record_execution_metrics(awaited_action: &AwaitedAction, is_retry: bool) {
     // Record stage transition
     EXECUTION_METRICS.execution_stage_transitions.add(1, &attrs);
 
+    // One completion per committed terminal state, independent of database backend.
+    // Only platform (3) and result (3) label this counter: at most 9 sets.
+    let mut completion_attrs = vec![KeyValue::new(
+        "platform",
+        nativelink_util::workload_metrics::platform(
+            awaited_action
+                .action_info()
+                .platform_properties
+                .get("OSFamily")
+                .map_or("", String::as_str),
+        ),
+    )];
     // For completed actions, record the completion count with result
     match &action_state.stage {
         ActionStage::Completed(action_result) => {
-            let result = if action_result.exit_code == 0 {
+            let result = if action_result.exit_code == 0 && action_result.error.is_none() {
                 ExecutionResult::Success
             } else {
                 ExecutionResult::Failure
             };
-            attrs.push(KeyValue::new(EXECUTION_RESULT, result));
-            EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
+            completion_attrs.push(KeyValue::new(EXECUTION_RESULT, result));
+            EXECUTION_METRICS
+                .execution_completed_count
+                .add(1, &completion_attrs);
             nativelink_util::metrics::record_completed_execution_metrics(
                 action_result,
                 instance_name,
@@ -205,8 +219,15 @@ fn record_execution_metrics(awaited_action: &AwaitedAction, is_retry: bool) {
             );
         }
         ActionStage::CompletedFromCache(_) => {
-            attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
-            EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
+            completion_attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
+            EXECUTION_METRICS
+                .execution_completed_count
+                .add(1, &completion_attrs);
+            nativelink_util::workload_metrics::cache_hit(
+                awaited_action
+                    .maybe_origin_metadata()
+                    .and_then(|origin| origin.bazel_metadata.as_ref()),
+            );
         }
         _ => {}
     }
@@ -867,10 +888,13 @@ where
             // for the next pass rather than fighting for it.
             match self
                 .action_db
-                .update_awaited_action(new_awaited_action)
+                .update_awaited_action(new_awaited_action.clone())
                 .await
             {
-                Ok(()) => retired += 1,
+                Ok(()) => {
+                    record_execution_metrics(&new_awaited_action, false);
+                    retired += 1;
+                }
                 Err(err) if err.code == Code::Aborted => {}
                 Err(err) => {
                     return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
@@ -1091,13 +1115,21 @@ where
                         None => awaited_action.clone(),
                         Some(reloaded_awaited_action) => reloaded_awaited_action.clone(),
                     };
+                    // A concurrent worker may have committed its result while
+                    // this timeout lost a version race. Never overwrite or count it again.
+                    if new_awaited_action.state().stage.is_finished() {
+                        break;
+                    }
                     new_awaited_action.worker_set_state(state.clone(), (self.now_fn)().now());
                     let err = match self
                         .action_db
-                        .update_awaited_action(new_awaited_action)
+                        .update_awaited_action(new_awaited_action.clone())
                         .await
                     {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            record_execution_metrics(&new_awaited_action, false);
+                            break;
+                        }
                         Err(err) => err,
                     };
                     // Reload from the database if the action was outdated.
@@ -1382,6 +1414,8 @@ where
                 return Ok(());
             }
 
+            let queued_since = matches!(awaited_action.state().stage, ActionStage::Queued)
+                .then_some(awaited_action.state().last_transition_timestamp);
             let mut is_retry = false;
             let stage = match &update {
                 UpdateOperationType::KeepAlive => {
@@ -1681,6 +1715,15 @@ where
                 return Err(err);
             }
 
+            if let Some(since) = queued_since
+                && matches!(awaited_action.state().stage, ActionStage::Executing)
+            {
+                nativelink_util::workload_metrics::queue_wait(
+                    &awaited_action.action_info().platform_properties,
+                    since,
+                    now,
+                );
+            }
             record_execution_metrics(&awaited_action, is_retry);
 
             debug!(

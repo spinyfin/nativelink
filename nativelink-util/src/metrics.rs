@@ -656,7 +656,7 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
 
         execution_completed_count: meter
             .u64_counter("execution.completed.count")
-            .with_description("Total number of completed executions by result")
+            .with_description("Committed terminal scheduler operations, once per operation, by bounded platform (3) and result (3); excludes GetActionResult cache lookups and retry attempts")
             .with_unit("{action}")
             .build(),
 

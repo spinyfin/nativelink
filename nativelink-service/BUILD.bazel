@@ -69,6 +69,7 @@ rust_test_suite(
     timeout = "moderate",
     srcs = [
         "tests/ac_server_test.rs",
+        "tests/ac_server_workload_metrics_test.rs",
         "tests/bep_server_test.rs",
         "tests/bytestream_server_test.rs",
         "tests/capabilities_server_test.rs",
@@ -85,6 +86,7 @@ rust_test_suite(
     ],
     compile_data = glob(["tests/data/**"]) + [
         "//nativelink-util:tests/data/SekienAkashita.jpg",
+        "//nativelink-util:tests/metrics_recorder.rs",
     ],
     proc_macro_deps = [
         "//nativelink-macro",

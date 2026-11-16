@@ -97,10 +97,12 @@ rust_test_suite(
         "tests/unsatisfiable_action_test.rs",
         "tests/worker_capability_index_test.rs",
         "tests/worker_outcomes_test.rs",
+        "tests/workload_completion_test.rs",
         "tests/worker_registry_test.rs",
         "tests/worker_running_operations_report_test.rs",
     ],
     compile_data = [
+        "//nativelink-util:tests/metrics_recorder.rs",
         "tests/utils/scheduler_utils.rs",
     ],
     proc_macro_deps = [

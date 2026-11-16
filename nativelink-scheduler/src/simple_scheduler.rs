@@ -953,6 +953,7 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        let mut workload_queue = nativelink_util::workload_metrics::QueueSnapshot::default();
         'actions: while let Some(action_state_result) = stream.next().await {
             queued_seen += 1;
             let loaded = match load_action(
@@ -969,6 +970,11 @@ impl SimpleScheduler {
                     continue;
                 }
             };
+            workload_queue.observe(
+                &loaded.action_info.inner.platform_properties,
+                loaded.action_info.inner.insert_timestamp,
+                unsatisfiable_pass.now,
+            );
             queued_ages.observe_since(
                 loaded.action_info.inner.insert_timestamp,
                 unsatisfiable_pass.now,
@@ -1143,6 +1149,7 @@ impl SimpleScheduler {
         record_unsatisfiable_queued(unsatisfiable_queued);
         record_queue_depth(queued_seen);
         record_queue_ages(&queued_ages);
+        workload_queue.record();
         if full_worker_logging {
             let actions: Vec<_> = oldest_queued
                 .iter()

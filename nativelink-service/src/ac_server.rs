@@ -30,7 +30,9 @@ use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::make_ctx_for_hash_func;
+use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::store_trait::{Store, StoreLike};
+use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use tonic::{Request, Response, Status};
@@ -194,6 +196,14 @@ impl ActionCache for AcServer {
             error!(error = ?err, "Error in get_action_result");
         }
 
+        if result.is_ok() {
+            let ctx = opentelemetry::Context::current();
+            let metadata = ctx
+                .baggage()
+                .get(BAZEL_METADATA_KEY)
+                .and_then(|value| request_metadata_from_baggage(value.as_str()).ok());
+            nativelink_util::workload_metrics::cache_hit(metadata.as_ref());
+        }
         result.map_err(Into::into)
     }
 

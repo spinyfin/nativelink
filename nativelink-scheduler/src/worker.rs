@@ -66,6 +66,9 @@ pub enum WorkerUpdate {
 
 #[derive(Debug, MetricsComponent)]
 pub struct PendingActionInfoData {
+    // Lives exactly as long as this occupied worker slot, including retries,
+    // eviction and disconnect. Failed channel sends never create a reservation.
+    _slot_reservation: nativelink_util::workload_metrics::SlotReservation,
     #[metric]
     pub action_info: ActionInfoWithProps,
     /// When the worker was told to kill this operation, recorded as the
@@ -472,6 +475,10 @@ impl Worker {
                 running_action_infos.insert(
                     operation_id,
                     PendingActionInfoData {
+                        _slot_reservation: nativelink_util::workload_metrics::SlotReservation::new(
+                            &action_info.inner.platform_properties,
+                            action_info.origin_metadata.bazel_metadata.as_ref(),
+                        ),
                         action_info,
                         kill_requested_at: None,
                         missed_reports: 0,
