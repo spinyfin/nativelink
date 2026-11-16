@@ -2402,3 +2402,170 @@ async fn zstd_over_filesystem_registers_the_cas_health_probe() -> Result<(), Err
     }
     Ok(())
 }
+
+// Exercise the same top-level capability used by CAS and ByteStream. Two
+// concatenated frames cannot survive a decode/re-encode with byte equality.
+#[nativelink_test]
+async fn size_partitioning_preserves_compressed_frames_on_both_routes() -> Result<(), Error> {
+    const THRESHOLD: u64 = 1024 * 1024;
+    let lower = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let upper = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let lower_zstd = Store::new(ZstdStore::new(&spec(), lower.clone())?);
+    let upper_zstd = Store::new(ZstdStore::new(&spec(), upper.clone())?);
+    let partition_spec = SizePartitioningSpec {
+        size: THRESHOLD,
+        lower_store: StoreSpec::Memory(MemorySpec::default()),
+        upper_store: StoreSpec::Memory(MemorySpec::default()),
+    };
+    let store = Store::new(SizePartitioningStore::new(
+        &partition_spec,
+        lower_zstd,
+        upper_zstd,
+    ));
+    let wire = store
+        .wire_compression_store()
+        .expect("transparent router capability");
+    for size in [THRESHOLD - 1, THRESHOLD, THRESHOLD + 1] {
+        let data = vec![b'x'; usize::try_from(size).unwrap()];
+        let digest = digest_for(&data);
+        let mid = data.len() / 2;
+        let mut frames = zstd::stream::encode_all(&data[..mid], 1).unwrap();
+        frames.extend(zstd::stream::encode_all(&data[mid..], 5).unwrap());
+        let frames = Bytes::from(frames);
+        // Even the upper partition's compressed bytes are below the threshold.
+        assert!((frames.len() as u64) < THRESHOLD);
+        if size == THRESHOLD {
+            let (mut tx, rx) = make_buf_channel_pair();
+            let upload = wire.clone().update_compressed(
+                digest,
+                DigestHasherFunc::Sha256,
+                WireCompressor::Zstd,
+                rx,
+            );
+            let send = async {
+                tx.send(frames.clone()).await?;
+                tx.send_eof()
+            };
+            let (written, ()) = tokio::try_join!(upload, send)?;
+            assert_eq!(written, frames.len() as u64);
+        } else {
+            wire.clone()
+                .update_compressed_oneshot(
+                    digest,
+                    DigestHasherFunc::Sha256,
+                    WireCompressor::Zstd,
+                    frames.clone(),
+                )
+                .await?;
+        }
+        let (selected, other) = if size < THRESHOLD {
+            (&lower, &upper)
+        } else {
+            (&upper, &lower)
+        };
+        assert_eq!(selected.get_part_unchunked(digest, 0, None).await?, frames);
+        assert_eq!(other.has(digest).await?, None);
+        let (tx, mut rx) = make_buf_channel_pair();
+        let read = wire
+            .clone()
+            .get_compressed(digest, WireCompressor::Zstd, tx);
+        let ((), streamed) = tokio::try_join!(read, rx.consume(None))?;
+        assert_eq!(streamed, frames);
+        let (batch, compressor) = wire
+            .clone()
+            .get_for_batch(digest, &[WireCompressor::Zstd])
+            .await?;
+        assert_eq!(compressor, Some(WireCompressor::Zstd));
+        assert_eq!(batch, frames);
+        let (identity, compressor) = wire.clone().get_for_batch(digest, &[]).await?;
+        assert_eq!(compressor, None);
+        assert_eq!(identity.as_ref(), data.as_slice());
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?.as_ref(),
+            data.as_slice()
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn size_partitioning_requires_wire_capability_on_both_routes() -> Result<(), Error> {
+    let memory = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let zstd = Store::new(ZstdStore::new(&spec(), memory.clone())?);
+    let partition_spec = SizePartitioningSpec {
+        size: 1024,
+        lower_store: StoreSpec::Memory(MemorySpec::default()),
+        upper_store: StoreSpec::Memory(MemorySpec::default()),
+    };
+    for (lower, upper) in [
+        (memory.clone(), zstd.clone()),
+        (zstd, memory.clone()),
+        (memory.clone(), memory),
+    ] {
+        let store = Store::new(SizePartitioningStore::new(&partition_spec, lower, upper));
+        assert!(store.wire_compression_store().is_none());
+        let data = b"identity fallback";
+        let digest = digest_for(data);
+        store
+            .update_oneshot(digest, Bytes::from_static(data))
+            .await?;
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?.as_ref(),
+            data
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn size_partitioning_registers_both_cas_health_probes() -> Result<(), Error> {
+    let root = make_temp_path("partition-health");
+    let mut leaves = Vec::new();
+    for partition in ["lower", "upper"] {
+        let stage_path = format!("{root}/{partition}/stage");
+        let content_path = format!("{root}/{partition}/content");
+        let fs_temp_path = format!("{root}/{partition}/fs-temp");
+        for path in [&stage_path, &content_path, &fs_temp_path] {
+            std::fs::create_dir_all(path)
+                .map_err(|e| make_err!(Code::Internal, "Failed to create {path}: {e}"))?;
+        }
+        leaves.push(StoreSpec::Compression(Box::new(CompressionSpec {
+            backend: StoreSpec::Filesystem(FilesystemSpec {
+                content_path,
+                temp_path: fs_temp_path,
+                eviction_policy: None,
+                read_buffer_size: 0,
+                block_size: 0,
+                max_concurrent_writes: 0,
+                evict_page_cache: false,
+            }),
+            compression_algorithm: CompressionAlgorithm::Zstd(spec_for(stage_path)),
+        })));
+    }
+    let store_spec = StoreSpec::SizePartitioning(Box::new(SizePartitioningSpec {
+        size: 1_048_576,
+        upper_store: leaves.pop().unwrap(),
+        lower_store: leaves.pop().unwrap(),
+    }));
+    let store_manager = Arc::new(StoreManager::new());
+    let mut builder = HealthRegistryBuilder::new("cas");
+    let _store = store_factory(&store_spec, &store_manager, Some(&mut builder)).await?;
+    let registry = builder.build();
+    let statuses: Vec<_> =
+        futures::StreamExt::collect(registry.health_status_report(&Duration::from_secs(5))).await;
+    assert_eq!(
+        statuses.len(),
+        2,
+        "both filesystem backend's probe must be registered: {statuses:?}"
+    );
+    for status in &statuses {
+        match &status.status {
+            HealthStatus::Ok { struct_name, .. } => assert!(
+                struct_name.contains("FilesystemStore"),
+                "unexpected probe: {struct_name}"
+            ),
+            other => panic!("unexpected health status: {other:?}"),
+        }
+    }
+    Ok(())
+}

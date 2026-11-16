@@ -388,9 +388,9 @@ pub enum WireCompressor {
 /// wire representation without a decode/re-encode round trip.
 ///
 /// A `StoreDriver` exposes this capability only when it is itself the store
-/// that owns the physical representation. Wrappers must not forward it: their
-/// own transformation may make the wrapped bytes unsuitable for wire
-/// passthrough.
+/// that owns the physical representation, or a transparent router whose every
+/// destination exposes this capability. Transforming wrappers must not forward
+/// it: their transformation may make wrapped bytes unsuitable for passthrough.
 #[async_trait]
 pub trait WireCompressionStore: Send + Sync + 'static {
     /// Stores a client-supplied compressed stream after validating it against

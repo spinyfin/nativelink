@@ -16,14 +16,20 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::try_join;
 use nativelink_config::stores::SizePartitioningSpec;
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
-use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+use nativelink_util::common::DigestInfo;
+use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::health_utils::{
+    HealthRegistryBuilder, HealthStatusIndicator, default_health_status_indicator,
+};
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, WireCompressionStore,
+    WireCompressor,
 };
 use tokio::join;
 
@@ -45,10 +51,86 @@ impl SizePartitioningStore {
             upper_store,
         })
     }
+
+    fn wire_partition(&self, digest: DigestInfo) -> Result<Arc<dyn WireCompressionStore>, Error> {
+        let store = if digest.size_bytes() < self.partition_size {
+            &self.lower_store
+        } else {
+            &self.upper_store
+        };
+        store
+            .wire_compression_store()
+            .err_tip(|| "Partition has no wire-compression capability")
+    }
+}
+
+#[async_trait]
+impl WireCompressionStore for SizePartitioningStore {
+    async fn update_compressed(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        digest_function: DigestHasherFunc,
+        compressor: WireCompressor,
+        reader: DropCloserReadHalf,
+    ) -> Result<u64, Error> {
+        self.wire_partition(digest)?
+            .update_compressed(digest, digest_function, compressor, reader)
+            .await
+    }
+
+    async fn get_compressed(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        compressor: WireCompressor,
+        writer: DropCloserWriteHalf,
+    ) -> Result<(), Error> {
+        self.wire_partition(digest)?
+            .get_compressed(digest, compressor, writer)
+            .await
+    }
+
+    async fn update_compressed_oneshot(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        digest_function: DigestHasherFunc,
+        compressor: WireCompressor,
+        data: Bytes,
+    ) -> Result<(), Error> {
+        self.wire_partition(digest)?
+            .update_compressed_oneshot(digest, digest_function, compressor, data)
+            .await
+    }
+
+    async fn get_for_batch(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        acceptable_compressors: &[WireCompressor],
+    ) -> Result<(Bytes, Option<WireCompressor>), Error> {
+        self.wire_partition(digest)?
+            .get_for_batch(digest, acceptable_compressors)
+            .await
+    }
 }
 
 #[async_trait]
 impl StoreDriver for SizePartitioningStore {
+    fn register_health(self: Arc<Self>, registry: &mut HealthRegistryBuilder) {
+        self.lower_store
+            .register_health(&mut registry.sub_builder("lower"));
+        self.upper_store
+            .register_health(&mut registry.sub_builder("upper"));
+    }
+
+    fn wire_compression_store(self: Arc<Self>) -> Option<Arc<dyn WireCompressionStore>> {
+        // Capability discovery precedes digest selection (including mixed batches).
+        // Expose it only when every route supports it; otherwise keep the normal
+        // server decode/encode fallback. Unlike transforming wrappers, this store
+        // routes by the logical digest size without changing the representation.
+        self.lower_store.wire_compression_store()?;
+        self.upper_store.wire_compression_store()?;
+        Some(self)
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         try_join!(
             self.upper_store.clone().into_inner().post_init(),
