@@ -1226,6 +1226,14 @@ mod tests {
             0,
             "the executable must keep its bit after staging"
         );
+        // The repair links outside the batch and has to make the same kind of
+        // link the batch would have: a clone, with one name.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            fs::metadata(&tool_path).await?.nlink(),
+            1,
+            "a relinked executable must be a clone on macOS"
+        );
         let stamped_path = format!("{download_dir}/stamped.txt");
         let stamped = fs::read(&stamped_path).await?;
         assert_eq!(from_utf8(&stamped)?, STAMPED_CONTENT);
@@ -1233,6 +1241,83 @@ mod tests {
         assert_eq!(
             fs::metadata(&stamped_path).await?.mode() & 0o777,
             STAMPED_MODE
+        );
+        Ok(())
+    }
+
+    /// On macOS an executable input is a clone of its variant, not a hardlink
+    /// to it: dyld resolves `@loader_path` from whichever name of the inode
+    /// the kernel reports, and a hardlink shares its inode with the variant in
+    /// the store, so a toolchain driver looked for its libraries beside the
+    /// store. Everything else stays a hardlink to the shared blob.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_clones_executable_inputs_on_macos()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const EXEC_CONTENT: &str = "#!/bin/sh\necho tool\n";
+        const PLAIN_CONTENT: &str = "plain input";
+
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let exec_digest = DigestInfo::new([41u8; 32], EXEC_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(exec_digest, EXEC_CONTENT.into())
+            .await?;
+        let plain_digest = DigestInfo::new([42u8; 32], PLAIN_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(plain_digest, PLAIN_CONTENT.into())
+            .await?;
+
+        let download_dir = stage_tree(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            vec![
+                FileNode {
+                    name: "tool".to_string(),
+                    digest: Some(exec_digest.into()),
+                    is_executable: true,
+                    ..Default::default()
+                },
+                FileNode {
+                    name: "plain.txt".to_string(),
+                    digest: Some(plain_digest.into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await?;
+
+        let tool_path = format!("{download_dir}/tool");
+        let tool = fs::read(&tool_path).await?;
+        assert_eq!(from_utf8(&tool)?, EXEC_CONTENT);
+        let tool_metadata = fs::metadata(&tool_path).await?;
+        let variant_path = fast_store
+            .get_executable_hardlink_source(&exec_digest)
+            .await?;
+        assert_ne!(
+            tool_metadata.ino(),
+            fs::metadata(&variant_path).await?.ino(),
+            "the staged executable must not share the variant's inode"
+        );
+        assert_eq!(
+            tool_metadata.nlink(),
+            1,
+            "the staged executable must be the only name of its inode"
+        );
+        assert_eq!(
+            tool_metadata.mode() & 0o777,
+            0o555,
+            "a clone keeps the variant's read-only executable mode"
+        );
+
+        let plain_path = format!("{download_dir}/plain.txt");
+        let plain = fs::read(&plain_path).await?;
+        assert_eq!(from_utf8(&plain)?, PLAIN_CONTENT);
+        assert!(
+            fs::metadata(&plain_path).await?.nlink() >= 2,
+            "a plain input stays a hardlink to the shared blob"
         );
         Ok(())
     }

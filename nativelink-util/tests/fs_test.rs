@@ -182,6 +182,82 @@ async fn remove_dir_all_leaves_shared_inodes_alone() -> Result<(), Box<dyn core:
     Ok(())
 }
 
+/// `clonefile_many` is what materializes executables on macOS, so its contract
+/// is the one hardlinking cannot meet: each destination gets its own inode
+/// (which is what makes dyld resolve `@loader_path` against the action tree
+/// rather than against the shared store), while the source's modes -- notably
+/// the read-only 0o555 of an executable variant -- survive verbatim. Batching
+/// must not change any of that, and a failing entry must neither abort the
+/// batch nor shift its neighbours' results, because the caller retries exactly
+/// the failed positions through `hard_link_many`.
+#[cfg(target_os = "macos")]
+#[nativelink_test]
+async fn clonefile_many_clones_in_order_and_isolates_failures()
+-> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_util::fs::clonefile_many;
+
+    let dir = env::temp_dir().join("clonefile_many_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+
+    let (src_a, src_b) = (dir.join("a.src"), dir.join("b.src"));
+    fs::write(&src_a, "a")?;
+    fs::write(&src_b, "b")?;
+    // The executable-variant convention: read-only and executable.
+    fs::set_permissions(&src_a, Permissions::from_mode(0o555))?;
+
+    // Middle entry's source does not exist, so only it may fail.
+    let (dst_a, dst_b) = (dir.join("a.dst"), dir.join("b.dst"));
+    let missing_dst = dir.join("missing.dst");
+    let clones = vec![
+        (src_a.clone(), dst_a.clone()),
+        (dir.join("missing.src"), missing_dst.clone()),
+        (src_b.clone(), dst_b.clone()),
+    ];
+    let results = clonefile_many(clones).await?;
+
+    assert_eq!(results.len(), 3, "one result per input");
+    assert!(results[0].is_ok(), "first clone should succeed");
+    assert!(results[1].is_err(), "missing source should fail");
+    assert!(
+        results[2].is_ok(),
+        "a failed clone must not abort the rest of the batch"
+    );
+
+    assert_eq!(fs::read_to_string(&dst_a)?, "a", "clone copies content");
+    assert_eq!(fs::read_to_string(&dst_b)?, "b", "clone copies content");
+
+    // A hardlink would share the source's inode. A clone must not: dyld
+    // resolves `@loader_path` from the path the kernel reports for the image,
+    // and a shared inode lets that be the store path instead of this one.
+    assert_ne!(
+        fs::metadata(&dst_a)?.ino(),
+        fs::metadata(&src_a)?.ino(),
+        "clone must have its own inode"
+    );
+    assert_eq!(
+        fs::metadata(&dst_a)?.nlink(),
+        1,
+        "clone must be the only name of its inode"
+    );
+
+    assert_eq!(
+        fs::metadata(&dst_a)?.permissions().mode() & 0o777,
+        0o555,
+        "clonefile copies the source's modes verbatim"
+    );
+
+    // The caller retries a failed position with `hard_link`, which fails on an
+    // existing destination, so a failure must leave nothing behind.
+    assert!(
+        !fs::exists(&missing_dst)?,
+        "a failed clone must not leave a destination behind"
+    );
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[nativelink_test]
 async fn freebind_allows_binding_unassigned_address() -> Result<(), Box<dyn core::error::Error>> {

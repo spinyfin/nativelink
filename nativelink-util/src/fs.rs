@@ -362,6 +362,73 @@ pub async fn hard_link_many(
     .await
 }
 
+/// Clones many files under a single permit and a single `spawn_blocking`
+/// dispatch, returning one result per input in the same order. macOS only.
+///
+/// Unlike a hardlink, a `clonefile(2)` clone gets its own inode whose blocks
+/// are shared copy-on-write with the source. It costs about what a hardlink
+/// costs and adds no disk usage, but the destination is a distinct file with a
+/// single name, so the kernel answers `F_GETPATH` on it with the path it was
+/// cloned to rather than with some other name of a shared inode. Callers that
+/// materialize executables need that: see `materialize_link_batch` in
+/// `nativelink-worker`.
+///
+/// Batched for the same reason [`hard_link_many`] is, and doubly so: a clone
+/// takes the same APFS per-volume metadata lock a `hard_link(2)` does, and it
+/// never leaves a file descriptor open either, so one permit covers the batch
+/// without touching the open-file budget [`OPEN_FILE_SEMAPHORE`] protects.
+///
+/// `clonefile(2)` requires APFS and a destination that does not exist, and it
+/// is atomic on failure. A failed entry is unlinked defensively anyway so the
+/// caller can retry it through [`hard_link_many`], which also works on HFS+
+/// and any other same-volume filesystem.
+#[cfg(target_os = "macos")]
+pub async fn clonefile_many(
+    clones: Vec<(PathBuf, PathBuf)>,
+) -> Result<Vec<Result<(), Error>>, Error> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // From <sys/clonefile.h>: don't follow symlinks. The `libc` crate exposes
+    // `clonefile` but not this flag constant.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+
+    call_with_permit(move |_| {
+        Ok(clones
+            .into_iter()
+            .map(|(src, dst)| {
+                let (Ok(src_c), Ok(dst_c)) = (
+                    CString::new(src.as_os_str().as_bytes()),
+                    CString::new(dst.as_os_str().as_bytes()),
+                ) else {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "Path contains an interior NUL byte: {} -> {}",
+                        src.display(),
+                        dst.display()
+                    ));
+                };
+                // SAFETY: clonefile(2) takes two NUL-terminated C strings and a
+                // flag word. Both `CString`s are owned here for the duration of
+                // the call, so the pointers stay valid.
+                let res =
+                    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
+                if res == 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                // clonefile(2) is atomic, so `dst` should not exist after a
+                // failure. Unlink defensively regardless: the caller retries
+                // through `hard_link(2)`, which fails on an existing
+                // destination.
+                drop(std::fs::remove_file(&dst));
+                Err(Error::from(err))
+            })
+            .collect())
+    })
+    .await
+}
+
 pub async fn set_permissions(src: impl AsRef<Path>, perm: Permissions) -> Result<(), Error> {
     let src = src.as_ref().to_owned();
     call_with_permit(move |_| std::fs::set_permissions(src, perm).map_err(Into::<Error>::into))
