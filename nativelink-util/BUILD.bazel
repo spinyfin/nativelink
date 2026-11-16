@@ -21,6 +21,7 @@ rust_library(
         "src/action_messages.rs",
         "src/adaptive_permits.rs",
         "src/buf_channel.rs",
+        "src/cache_events.rs",
         "src/channel_body_for_tests.rs",
         "src/chunked_stream.rs",
         "src/common.rs",

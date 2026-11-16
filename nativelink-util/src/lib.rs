@@ -15,6 +15,7 @@
 pub mod action_messages;
 pub mod adaptive_permits;
 pub mod buf_channel;
+pub mod cache_events;
 pub mod channel_body_for_tests;
 pub mod chunked_stream;
 pub mod common;

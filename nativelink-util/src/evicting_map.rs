@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use crate::cache_events::{self, Removal, StoreEvent};
 use crate::instant_wrapper::InstantWrapper;
 use crate::metrics::{record_cache_entries_delta, saturating_i64};
 use crate::metrics_utils::{Counter, CounterWithTime};
@@ -50,6 +51,11 @@ struct EvictionItem<T: LenEntry + Debug> {
 }
 
 pub trait LenEntry: 'static {
+    /// Persisted write time when available; unknown ages are not fabricated.
+    fn inserted_at(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+
     /// Length of referenced data.
     fn len(&self) -> u64;
 
@@ -83,6 +89,10 @@ pub trait LenEntry: 'static {
 }
 
 impl<T: LenEntry + Send + Sync> LenEntry for Arc<T> {
+    fn inserted_at(&self) -> Option<std::time::SystemTime> {
+        self.as_ref().inserted_at()
+    }
+
     #[inline]
     fn len(&self) -> u64 {
         T::len(self.as_ref())
@@ -156,6 +166,8 @@ struct State<
     /// change.
     pending_size_delta: i64,
     pending_entries_delta: i64,
+    // Enabled with the existing cache_metrics wrapper; flushed outside the lock.
+    pending_events: Option<Vec<StoreEvent>>,
 }
 
 type RemoveFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -256,7 +268,7 @@ impl<
         &mut self,
         key: &Q,
         eviction_item: &EvictionItem<T>,
-        replaced: bool,
+        reason: Removal,
     ) -> (T, Vec<RemoveFuture>)
     where
         T: Clone,
@@ -272,7 +284,19 @@ impl<
         self.sum_store_size -= eviction_item.data.len();
         self.pending_size_delta -= saturating_i64(eviction_item.data.len());
         self.pending_entries_delta -= 1;
-        if replaced {
+        if let Some(events) = &mut self.pending_events {
+            // LRU events include ages and are recorded at the policy decision.
+            if reason != Removal::Lru {
+                events.push(StoreEvent {
+                    event: "removed",
+                    reason: reason.reason(),
+                    stored: eviction_item.data.content_len(),
+                    allocated: eviction_item.data.len(),
+                    age: None,
+                });
+            }
+        }
+        if reason == Removal::Replaced {
             self.replaced_items.inc();
             self.replaced_bytes.add(eviction_item.data.len());
         } else {
@@ -303,7 +327,7 @@ impl<
         let replaced_item = self
             .lru
             .put(key.clone(), eviction_item)
-            .map(|old_item| self.remove(key.borrow(), &old_item, true));
+            .map(|old_item| self.remove(key.borrow(), &old_item, Removal::Replaced));
 
         if is_leased {
             self.leased_bytes += new_item_size;
@@ -429,6 +453,7 @@ where
                 remove_callbacks: Vec::new(),
                 pending_size_delta: 0,
                 pending_entries_delta: 0,
+                pending_events: None,
             }),
             anchor_time,
             max_bytes: config.max_bytes as u64,
@@ -452,10 +477,31 @@ where
         // report everything already resident twice.
         {
             let mut state = self.state.lock();
+            state.pending_events = Some(Vec::new());
             state.pending_size_delta = saturating_i64(state.sum_store_size);
             state.pending_entries_delta = i64::try_from(state.lru.len()).unwrap_or(i64::MAX);
         }
+        cache_events::initialize(self.max_bytes, self.cache_size_attrs.get().unwrap());
+        // Empty stores must expose zero occupancy before the first write.
+        record_cache_entries_delta(0, 0, self.cache_size_attrs.get().unwrap());
         self.flush_cache_size_metrics();
+    }
+
+    /// Rejected uploads never entered the resident map. Only filesystem upload
+    /// paths call this, so startup cleanup and generic insert_if are not uploads.
+    pub fn record_duplicate(&self, data: &T, reason: &'static str) {
+        if let Some(attrs) = self.cache_size_attrs.get() {
+            cache_events::publish(
+                [StoreEvent {
+                    event: "duplicate",
+                    reason,
+                    stored: data.content_len(),
+                    allocated: data.len(),
+                    age: None,
+                }],
+                attrs,
+            );
+        }
     }
 
     /// Records the size and entry-count changes accumulated under the lock.
@@ -467,13 +513,19 @@ where
         let Some(attrs) = self.cache_size_attrs.get() else {
             return;
         };
-        let (size_delta, entries_delta) = {
+        let (size_delta, entries_delta, events) = {
             let mut state = self.state.lock();
             (
                 core::mem::take(&mut state.pending_size_delta),
                 core::mem::take(&mut state.pending_entries_delta),
+                state
+                    .pending_events
+                    .as_mut()
+                    .map(core::mem::take)
+                    .unwrap_or_default(),
             )
         };
+        cache_events::publish(events, attrs);
         if size_delta == 0 && entries_delta == 0 {
             return;
         }
@@ -609,7 +661,32 @@ where
                 .pop_evictable()
                 .expect("Evictable LRU key disappeared while state was locked");
             debug!(?key, "Evicting");
-            let (data, futures) = state.remove(key.borrow(), &eviction_item, false);
+            let capacity = (max_bytes != 0 && state.sum_store_size >= max_bytes)
+                || (self.max_count != 0
+                    && u64::try_from(state.lru.len() + 1).unwrap_or(u64::MAX) > self.max_count);
+            let reason = if capacity {
+                Removal::Lru
+            } else {
+                Removal::Expired
+            };
+            if capacity && let Some(events) = &mut state.pending_events {
+                let access = i64::from(self.elapsed_seconds())
+                    .saturating_sub(i64::from(eviction_item.seconds_since_anchor))
+                    .max(0) as u64;
+                let insert = eviction_item
+                    .data
+                    .inserted_at()
+                    .and_then(|at| self.anchor_time.now().duration_since(at).ok())
+                    .map(|age| age.as_secs());
+                events.push(StoreEvent {
+                    event: "removed",
+                    reason: "lru",
+                    stored: eviction_item.data.content_len(),
+                    allocated: eviction_item.data.len(),
+                    age: Some((access, insert)),
+                });
+            }
+            let (data, futures) = state.remove(key.borrow(), &eviction_item, reason);
             items_to_unref.push(data);
             removal_futures.extend(futures);
         }
@@ -678,7 +755,7 @@ where
                                 lru_len -= 1;
                                 info!(?key, "Item expired, evicting");
                                 let (data, futures) =
-                                    state.remove(key.borrow(), &eviction_item, false);
+                                    state.remove(key.borrow(), &eviction_item, Removal::Expired);
                                 // Store data for later unref - we can't drop state here as we're still iterating
                                 data_to_unref.push(data);
                                 removal_futures.extend(futures);
@@ -750,7 +827,8 @@ where
                     .pop_entry(key.borrow())
                     .expect("entry was just observed via get_mut");
                 info!(?popped_key, "Item expired, evicting");
-                let (data, futures) = state.remove(popped_key.borrow(), &eviction_item, false);
+                let (data, futures) =
+                    state.remove(popped_key.borrow(), &eviction_item, Removal::Expired);
                 (None, Some(data), futures)
             } else {
                 entry.seconds_since_anchor = self.elapsed_seconds();
@@ -942,6 +1020,15 @@ where
         let mut removal_futures = Vec::new();
         for (key, data) in inserts {
             let new_item_size = data.len();
+            if let Some(events) = &mut state.pending_events {
+                events.push(StoreEvent {
+                    event: "inserted",
+                    reason: "committed",
+                    stored: data.content_len(),
+                    allocated: new_item_size,
+                    age: None,
+                });
+            }
             let eviction_item = EvictionItem {
                 seconds_since_anchor,
                 data,
@@ -978,7 +1065,8 @@ where
 
             // Then try to remove the requested item
             let removed = if let Some(entry) = state.lru.pop(key.borrow()) {
-                let (removed_item, more_removal_futures) = state.remove(key, &entry, false);
+                let (removed_item, more_removal_futures) =
+                    state.remove(key, &entry, Removal::Explicit);
                 removal_futures.extend(more_removal_futures);
                 Some(removed_item)
             } else {
@@ -1028,7 +1116,7 @@ where
 
             // Then try to remove the requested item
             let removed_item = if let Some(entry) = state.lru.pop(key.borrow()) {
-                let (item, more_removal_futures) = state.remove(key, &entry, false);
+                let (item, more_removal_futures) = state.remove(key, &entry, Removal::Explicit);
                 removal_futures.extend(more_removal_futures);
                 Some(item)
             } else {
