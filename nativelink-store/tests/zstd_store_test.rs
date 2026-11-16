@@ -2569,3 +2569,102 @@ async fn size_partitioning_registers_both_cas_health_probes() -> Result<(), Erro
     }
     Ok(())
 }
+
+#[nativelink_test]
+async fn shards_preserve_frames_and_route_by_digest() -> Result<(), Error> {
+    use nativelink_config::stores::{ShardConfig, ShardSpec};
+    use nativelink_store::shard_store::ShardStore;
+
+    let backends = [
+        Store::new(MemoryStore::new(&MemorySpec::default())),
+        Store::new(MemoryStore::new(&MemorySpec::default())),
+    ];
+    let children = backends
+        .iter()
+        .map(|backend| Ok(Store::new(ZstdStore::new(&spec(), backend.clone())?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let shard_spec = ShardSpec {
+        stores: [1, 3]
+            .into_iter()
+            .map(|weight| ShardConfig {
+                store: StoreSpec::Memory(MemorySpec::default()),
+                weight: Some(weight),
+            })
+            .collect(),
+    };
+    let store = Store::new(ShardStore::new(&shard_spec, children.clone())?);
+    let wire = store.wire_compression_store().unwrap();
+    let mut visited = [false, false];
+    for value in 0..64u8 {
+        let data = vec![value; 4096];
+        let digest = digest_for(&data);
+        let mut frames = zstd::stream::encode_all(&data[..2048], 1).unwrap();
+        frames.extend(zstd::stream::encode_all(&data[2048..], 7).unwrap());
+        let frames = Bytes::from(frames);
+        // First establish ownership using the ordinary uncompressed route.
+        store
+            .update_oneshot(digest, Bytes::from(data.clone()))
+            .await?;
+        let owner = usize::from(backends[0].has(digest).await?.is_none());
+        visited[owner] = true;
+        assert_eq!(backends[1 - owner].has(digest).await?, None);
+        if value % 2 == 0 {
+            wire.clone()
+                .update_compressed_oneshot(
+                    digest,
+                    DigestHasherFunc::Sha256,
+                    WireCompressor::Zstd,
+                    frames.clone(),
+                )
+                .await?;
+        } else {
+            let (mut tx, rx) = make_buf_channel_pair();
+            let (written, ()) = tokio::try_join!(
+                wire.clone().update_compressed(
+                    digest,
+                    DigestHasherFunc::Sha256,
+                    WireCompressor::Zstd,
+                    rx
+                ),
+                async {
+                    tx.send(frames.clone()).await?;
+                    tx.send_eof()
+                }
+            )?;
+            assert_eq!(written, frames.len() as u64);
+        }
+        assert_eq!(
+            backends[owner].get_part_unchunked(digest, 0, None).await?,
+            frames
+        );
+        assert_eq!(backends[1 - owner].has(digest).await?, None);
+        let (tx, mut rx) = make_buf_channel_pair();
+        let ((), read) = tokio::try_join!(
+            wire.clone()
+                .get_compressed(digest, WireCompressor::Zstd, tx),
+            rx.consume(None)
+        )?;
+        assert_eq!(read, frames);
+        assert_eq!(
+            wire.clone()
+                .get_for_batch(digest, &[WireCompressor::Zstd])
+                .await?,
+            (frames, Some(WireCompressor::Zstd))
+        );
+        assert_eq!(
+            wire.clone().get_for_batch(digest, &[]).await?,
+            (Bytes::from(data), None)
+        );
+    }
+    assert!(visited.into_iter().all(|seen| seen));
+    for index in 0..children.len() {
+        let mut mixed = children.clone();
+        mixed[index] = backends[index].clone();
+        assert!(
+            Store::new(ShardStore::new(&shard_spec, mixed)?)
+                .wire_compression_store()
+                .is_none()
+        );
+    }
+    Ok(())
+}

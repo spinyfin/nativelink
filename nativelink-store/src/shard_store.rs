@@ -19,15 +19,19 @@ use std::hash::DefaultHasher;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::future::try_join_all;
 use futures::stream::{FuturesUnordered, TryStreamExt};
 use nativelink_config::stores::ShardSpec;
 use nativelink_error::{Error, ResultExt, error_if};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
+use nativelink_util::common::DigestInfo;
+use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, WireCompressionStore,
+    WireCompressor,
 };
 
 #[derive(Debug, MetricsComponent)]
@@ -90,6 +94,12 @@ impl ShardStore {
         }))
     }
 
+    fn wire_shard(&self, digest: DigestInfo) -> Result<Arc<dyn WireCompressionStore>, Error> {
+        self.get_store(&digest.into())
+            .wire_compression_store()
+            .err_tip(|| "Selected shard has no wire-compression capability")
+    }
+
     fn get_store_index(&self, store_key: &StoreKey) -> usize {
         let key = match store_key {
             StoreKey::Digest(digest) => {
@@ -146,7 +156,63 @@ impl ShardStore {
 }
 
 #[async_trait]
+impl WireCompressionStore for ShardStore {
+    async fn update_compressed(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        digest_function: DigestHasherFunc,
+        compressor: WireCompressor,
+        reader: DropCloserReadHalf,
+    ) -> Result<u64, Error> {
+        self.wire_shard(digest)?
+            .update_compressed(digest, digest_function, compressor, reader)
+            .await
+    }
+
+    async fn get_compressed(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        compressor: WireCompressor,
+        writer: DropCloserWriteHalf,
+    ) -> Result<(), Error> {
+        self.wire_shard(digest)?
+            .get_compressed(digest, compressor, writer)
+            .await
+    }
+
+    async fn update_compressed_oneshot(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        digest_function: DigestHasherFunc,
+        compressor: WireCompressor,
+        data: Bytes,
+    ) -> Result<(), Error> {
+        self.wire_shard(digest)?
+            .update_compressed_oneshot(digest, digest_function, compressor, data)
+            .await
+    }
+
+    async fn get_for_batch(
+        self: Arc<Self>,
+        digest: DigestInfo,
+        acceptable_compressors: &[WireCompressor],
+    ) -> Result<(Bytes, Option<WireCompressor>), Error> {
+        self.wire_shard(digest)?
+            .get_for_batch(digest, acceptable_compressors)
+            .await
+    }
+}
+
+#[async_trait]
 impl StoreDriver for ShardStore {
+    fn wire_compression_store(self: Arc<Self>) -> Option<Arc<dyn WireCompressionStore>> {
+        // Discovery precedes digest selection. Every possible route must work.
+        for shard in &self.weights_and_stores {
+            shard.store.wire_compression_store()?;
+        }
+        Some(self)
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         let mut futures = vec![];
         for store_and_weight in &self.weights_and_stores {
