@@ -141,6 +141,7 @@ fn last_sum_value(
     requests: &[ExportMetricsServiceRequest],
     name: &str,
     cache_type: &str,
+    filters: &[(&str, &str)],
 ) -> Option<i64> {
     let mut last = None;
     for request in requests {
@@ -156,6 +157,16 @@ fn last_sum_value(
                                 && kv.value.as_ref().and_then(|v| v.value.as_ref())
                                     == Some(&any_value::Value::StringValue(cache_type.to_string()))
                         });
+                        let matches = matches
+                            && filters.iter().all(|(key, value)| {
+                                point.attributes.iter().any(|kv| {
+                                    kv.key == *key
+                                        && kv.value.as_ref().and_then(|v| v.value.as_ref())
+                                            == Some(&any_value::Value::StringValue(
+                                                value.to_string(),
+                                            ))
+                                })
+                            });
                         if let (true, Some(number_data_point::Value::AsInt(v))) =
                             (matches, point.value)
                         {
@@ -210,17 +221,56 @@ async fn cache_size_metrics_follow_inserts_replacements_evictions_and_removals()
     evicting_map.insert(key4, blob(1)).await; // over max_count, evicts key1: 13 bytes, 3 entries
     assert!(evicting_map.remove(&key3).await); // 8 bytes, 2 entries
 
+    let expiry = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_seconds: 1,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    expiry.enable_cache_size_metrics(vec![KeyValue::new("cache.type", "expiry")]);
+    expiry.insert(key1, blob(10)).await;
+    expiry.insert(key2, blob(20)).await;
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(2));
+    assert!(expiry.get(&key1).await.is_none()); // Expiry on read.
+    expiry.insert(key3, blob(30)).await; // Expiry in the policy loop, without capacity pressure.
+    assert!(expiry.remove_if(&key3, |_| true).await);
+
     meter_provider.force_flush()?;
     let requests = received.lock().unwrap().split_off(0);
     meter_provider.shutdown()?;
 
     assert_eq!(
-        last_sum_value(&requests, "cache.size", "test_cache"),
+        last_sum_value(&requests, "cache.size", "test_cache", &[]),
         Some(8)
     );
     assert_eq!(
-        last_sum_value(&requests, "cache.entries", "test_cache"),
+        last_sum_value(&requests, "cache.entries", "test_cache", &[]),
         Some(2)
+    );
+    let events = |cache, event, reason| {
+        last_sum_value(
+            &requests,
+            "hub.store.events",
+            cache,
+            &[("event", event), ("reason", reason)],
+        )
+    };
+    assert_eq!(events("test_cache", "inserted", "committed"), Some(3)); // Startup inventory excluded.
+    assert_eq!(events("test_cache", "removed", "replaced"), Some(1));
+    assert_eq!(events("test_cache", "removed", "lru"), Some(1));
+    assert_eq!(events("test_cache", "removed", "explicit"), Some(1));
+    assert_eq!(events("expiry", "removed", "expired"), Some(2));
+    assert_eq!(events("expiry", "removed", "lru"), Some(0));
+    assert_eq!(events("expiry", "removed", "explicit"), Some(1));
+    assert_eq!(
+        last_sum_value(
+            &requests,
+            "hub.store.event.bytes",
+            "test_cache",
+            &[("reason", "lru"), ("representation", "stored")]
+        ),
+        Some(10)
     );
     Ok(())
 }

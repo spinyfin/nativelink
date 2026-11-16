@@ -150,6 +150,7 @@ rust_test_suite(
         "tests/azure_blob_store_test.rs",
         "tests/azurite_store_test.rs",
         "tests/cache_metrics_remove_metrics_test.rs",
+        "tests/cache_events_test.rs",
         "tests/cache_metrics_store_test.rs",
         "tests/common_s3_utils_test.rs",
         "tests/completeness_checking_store_test.rs",
