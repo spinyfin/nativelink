@@ -1853,9 +1853,16 @@ async fn relink_evicted_input(
                 .await
                 .err_tip(|| "Resolving an evicted hardlink source again")?;
             let dst = link.dst.clone();
-            file_entry
+            let linked = file_entry
                 .get_file_path_locked(|src| async move { fs::hard_link(src, dst).await })
-                .await
+                .await;
+            if linked.as_ref().is_err_and(|err| err.code == Code::NotFound) {
+                // The store lists the blob and its file is gone. The fetch
+                // above did nothing for that reason, and neither will the
+                // next one unless the store forgets the entry.
+                filesystem_store.forget_if_missing(&link.digest).await;
+            }
+            linked
         },
     )
     .await?;

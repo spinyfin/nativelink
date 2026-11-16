@@ -1768,12 +1768,22 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // writable fd opened by `copy` is fully closed before the `rename`
         // publishes the inode, so no reachable hardlink of the variant ever has
         // an open writer.
-        spawn_blocking!(
+        let result = spawn_blocking!(
             "filesystem_store_executable_variant",
             move || -> Result<(), Error> {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::copy(&src_path, &temp_owned).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                    // `NotFound` can also be the variant directory. Only a
+                    // source that is gone is a stale index entry, which the
+                    // caller drops and reports as a miss.
+                    let source_gone = e.kind() == std::io::ErrorKind::NotFound
+                        && matches!(std::fs::exists(&src_path), Ok(false));
+                    let code = if source_gone {
+                        Code::NotFound
+                    } else {
+                        Code::Internal
+                    };
+                    make_err!(code, "executable-variant copy failed: {e:?}")
                 })?;
                 std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
                     .map_err(|e| {
@@ -1818,7 +1828,54 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             }
         )
         .await
-        .err_tip(|| "executable-variant spawn_blocking join failed")?
+        .err_tip(|| "executable-variant spawn_blocking join failed")?;
+        if result.as_ref().is_err_and(|err| err.code == Code::NotFound) {
+            // The caller populates the fast store and resolves again on
+            // `NotFound`, which only fetches once the stale entry is gone.
+            self.forget_entry_if_missing(digest, &file_entry).await;
+        }
+        result
+    }
+
+    /// Drops the index entry for `digest` when the file it names is no longer
+    /// on disk, and reports whether it did.
+    ///
+    /// For a caller that used the blob's path and found nothing there. The
+    /// index is what `has()` answers from, so `populate_fast_store` takes a
+    /// blob with a stale entry for resident and never fetches it: every action
+    /// that needs the blob then fails until the process restarts. With the
+    /// entry gone the next populate fetches the blob again.
+    pub async fn forget_if_missing(&self, digest: &DigestInfo) -> bool {
+        let Some(entry) = self.evicting_map.get(&digest.into()).await else {
+            return false;
+        };
+        self.forget_entry_if_missing(digest, &entry).await
+    }
+
+    async fn forget_entry_if_missing(&self, digest: &DigestInfo, entry: &Arc<Fe>) -> bool {
+        // Looked at under the entry's path lock, which a rename of the file
+        // takes for writing, and released before the removal, whose `unref()`
+        // takes it too.
+        let missing = entry
+            .get_file_path_locked(|path| async move {
+                Ok(matches!(
+                    fs::metadata(&path).await,
+                    Err(err) if err.code == Code::NotFound
+                ))
+            })
+            .await
+            .unwrap_or(false);
+        if !missing {
+            return false;
+        }
+        warn!(
+            %digest,
+            "Filesystem store map/disk divergence: the blob's file is gone, removing its entry so it is fetched again",
+        );
+        // Only this entry: one inserted since has a file of its own.
+        self.evicting_map
+            .remove_if(&digest.into(), |map_entry| Arc::ptr_eq(map_entry, entry))
+            .await
     }
 
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
