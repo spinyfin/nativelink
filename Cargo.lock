@@ -3304,6 +3304,7 @@ dependencies = [
  "webpki-roots",
  "wincode",
  "zip",
+ "zstd",
 ]
 
 [[package]]

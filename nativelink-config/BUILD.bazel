@@ -89,7 +89,10 @@ rust_test_suite(
     ],
     data = glob(
         ["examples/*.json5"],
-    ) + ["tests/duplicate_servers.json5"],
+    ) + [
+        "tests/duplicate_servers.json5",
+        "//deployment-examples:configs",
+    ],
     deps = [
         "//nativelink-config",
         "//nativelink-error",

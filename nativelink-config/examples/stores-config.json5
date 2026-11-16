@@ -184,7 +184,7 @@
            "content_path": "/tmp/nativelink/data/content_path-cas",
            "temp_path": "/tmp/nativelink/data/tmp_path-cas",
            "eviction_policy": {
-             "max_bytes": "2gb",
+             "max_bytes": "2gb"
            }
          }
        }
@@ -192,6 +192,30 @@
     },
     {
       name: "13",
+      "compression": {
+       "compression_algorithm": {
+         "zstd": {
+           "temp_path": "/var/tmp/nativelink-zstd",
+           "max_compressed_upload_size": "512MiB",
+           "max_concurrent_staged_uploads": 4,
+           "max_concurrent_identity_ops": 256,
+           "compression_level": 9,
+           "max_recompression_size": "64MiB",
+           "max_concurrent_recompressions": 1,
+           "max_inline_commit_size": "4MiB",
+           "stage_timeout_s": 600,
+           "commit_timeout_s": 300
+         }
+       },
+       "backend": {
+         "memory": {
+           "eviction_policy": { "max_bytes": "10GiB" }
+         }
+       }
+     }
+    },
+    {
+      name: "14",
       "dedup": {
        "index_store": {
          "memory": {
@@ -230,7 +254,7 @@
      }
     },
     {
-      name: "14",
+      name: "15",
       "existence_cache": {
        "backend": {
          "memory": {
@@ -246,7 +270,7 @@
      }
     },
     {
-      name: "15",
+      name: "16",
       "fast_slow": {
        "fast": {
          "filesystem": {
@@ -269,7 +293,7 @@
      }
     },
     {
-      name: "16",
+      name: "17",
       "shard": {
        "stores": [
         {
@@ -285,7 +309,7 @@
      }
     },
     {
-      name: "17",
+      name: "18",
       "filesystem": {
        "content_path": "/tmp/nativelink/data-worker-test/content_path-cas",
        "temp_path": "/tmp/nativelink/data-worker-test/tmp_path-cas",
@@ -295,13 +319,13 @@
      }
     },
     {
-      name: "18",
+      name: "19",
       "ref_store": {
        "name": "FS_CONTENT_STORE"
      }
     },
     {
-      name: "19",
+      name: "20",
       "size_partitioning": {
        "size": "128mib",
        "lower_store": {
@@ -318,7 +342,7 @@
      }
     },
     {
-      name: "20",
+      name: "21",
       "grpc": {
        "instance_name": "main",
        "endpoints": [
@@ -339,7 +363,7 @@
      }
     },
     {
-      name: "21",
+      name: "22",
       "redis_store": {
        "addresses": [
          "redis://127.0.0.1:6379/",
@@ -348,11 +372,11 @@
      }
     },
     {
-      name: "22",
+      name: "23",
       "noop": {}
     },
     {
-      name: "23",
+      name: "24",
       "experimental_mongo": {
          "connection_string": "mongodb://localhost:27017",
          "database": "nativelink",

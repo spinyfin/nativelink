@@ -441,6 +441,21 @@ pub struct ByteStreamConfig {
     )]
     pub persist_stream_on_disconnect_timeout_s: usize,
 
+    /// How long, in seconds, to wait for the *next* `WriteRequest` of a
+    /// compressed (`compressed-blobs/...`) upload before failing it with
+    /// `DEADLINE_EXCEEDED`. A client that keeps making progress resets the
+    /// deadline on every message, so this never rejects a large upload — it
+    /// bounds a client that opens a compressed write, takes a store slot, then
+    /// stalls or never sends `finish_write`.
+    ///
+    /// Default: 60 seconds
+    #[serde(
+        default,
+        deserialize_with = "convert_duration_with_shellexpand",
+        skip_serializing_if = "is_default"
+    )]
+    pub compressed_upload_idle_timeout_s: usize,
+
     /// Recover a resumed upload (a write whose first offset is nonzero) that
     /// reaches an instance holding no state for its UUID, which happens when
     /// several instances sit behind a load balancer without session affinity.
@@ -465,6 +480,7 @@ impl Default for ByteStreamConfig {
             max_bytes_per_stream: 0,
             persist_stream_on_disconnect_timeout_s: 0,
             recover_unknown_uuid_resumes: true,
+            compressed_upload_idle_timeout_s: 0,
         }
     }
 }

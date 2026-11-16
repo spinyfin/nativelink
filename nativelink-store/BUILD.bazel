@@ -68,6 +68,7 @@ rust_library(
         "src/size_partitioning_store.rs",
         "src/store_manager.rs",
         "src/verify_store.rs",
+        "src/zstd_store.rs",
     ],
     proc_macro_deps = [
         "@crates//:async-trait",
@@ -130,6 +131,7 @@ rust_library(
         "@crates//:uuid",
         "@crates//:webpki-roots",
         "@crates//:wincode",
+        "@crates//:zstd",
     ] + select({
         "@platforms//os:macos": ["@crates//:libc"],
         "//conditions:default": [],
@@ -174,6 +176,7 @@ rust_test_suite(
         "tests/store_manager_test.rs",
         "tests/tls_client_no_roots_test.rs",
         "tests/verify_store_test.rs",
+        "tests/zstd_store_test.rs",
     ],
     compile_data = [
         "tests/mongo_runner/mod.rs",
@@ -248,6 +251,7 @@ rust_test_suite(
         "@crates//:webpki-roots",
         "@crates//:wincode",
         "@crates//:zip",
+        "@crates//:zstd",
     ] + select({
         # The caps crate only compiles on Linux: capabilities are a Linux
         # kernel concept, and macOS is also `unix`.
@@ -276,6 +280,7 @@ rust_test(
         "@crates//:redis",
         "@crates//:serde_json",
         "@crates//:sha2",
+        "@crates//:tracing-test",
     ],
 )
 

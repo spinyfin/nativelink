@@ -117,6 +117,7 @@ where
                         persist_stream_on_disconnect_timeout_s: old_config
                             .persist_stream_on_disconnect_timeout_s,
                         recover_unknown_uuid_resumes: true,
+                        compressed_upload_idle_timeout_s: 0,
                     },
                 })
                 .collect();
