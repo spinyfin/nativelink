@@ -584,7 +584,10 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
                 10.0,   // 10s
                 30.0,   // 30s
                 60.0,   // 1 minute
+                90.0,   // 90 seconds
                 120.0,  // 2 minutes
+                180.0,  // 3 minutes
+                240.0,  // 4 minutes
                 300.0,  // 5 minutes
                 600.0,  // 10 minutes
                 1800.0, // 30 minutes
@@ -609,6 +612,10 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
                 10.0,   // 10s
                 30.0,   // 30s
                 60.0,   // 1 minute
+                90.0,   // 90 seconds
+                120.0,  // 2 minutes
+                180.0,  // 3 minutes
+                240.0,  // 4 minutes
                 300.0,  // 5 minutes
                 600.0,  // 10 minutes
                 1800.0, // 30 minutes
@@ -632,6 +639,10 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
                 10.0,  // 10s
                 30.0,  // 30s
                 60.0,  // 1 minute
+                90.0,  // 90 seconds
+                120.0, // 2 minutes
+                180.0, // 3 minutes
+                240.0, // 4 minutes
                 300.0, // 5 minutes
                 600.0, // 10 minutes
             ])
