@@ -63,8 +63,12 @@ fn install_default_rustls_crypto_provider() {
 )]
 struct Args {
     /// Config file to use.
-    #[clap(value_parser)]
-    config_file: String,
+    #[clap(value_parser, required_unless_present = "tcp_probe")]
+    config_file: Option<String>,
+
+    /// Retry TCP access for Local Network authorization without starting a worker.
+    #[clap(long, conflicts_with = "config_file")]
+    tcp_probe: Option<std::net::SocketAddr>,
 }
 
 async fn inner_main(
@@ -87,12 +91,32 @@ async fn inner_main(
     Ok(())
 }
 
-fn get_config() -> Result<CasConfig, Error> {
-    let args = Args::parse();
-    CasConfig::try_from_json5_file(&args.config_file)
+fn get_config(args: &Args) -> Result<CasConfig, Error> {
+    CasConfig::try_from_json5_file(args.config_file.as_deref().unwrap_or_default())
 }
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let args = Args::parse();
+    if let Some(address) = args.tcp_probe {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
+            {
+                Ok(_stream) => break,
+                Err(error) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(error.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            format!("NATIVELINK_TCP_OK {address}\n").as_bytes(),
+        )?;
+        return Ok(());
+    }
     install_default_rustls_crypto_provider();
 
     // Set QoS to USER_INITIATED on the main thread *before* the tokio
@@ -116,7 +140,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     #[expect(clippy::disallowed_methods, reason = "tracing init on main runtime")]
     runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
 
-    let mut cfg = get_config()?;
+    let mut cfg = get_config(&args)?;
 
     let global_cfg = if let Some(global_cfg) = &mut cfg.global {
         if global_cfg.max_open_files == 0 {
