@@ -1890,6 +1890,7 @@ async fn read_only_executable_dir_preserves_cas_reads_without_reusing_variants()
         }
     }
 
+    #[cfg(target_os = "linux")]
     drop_all_fs_read_caps()?;
 
     let content_path = make_temp_path("content_path_read_only_exec");
@@ -2510,18 +2511,12 @@ fn drop_all_fs_read_caps() -> Result<(), Error> {
     Ok(())
 }
 
-// There are no capabilities to drop off Linux; a non-root run already gets
-// permission errors, which is all these tests need.
-#[cfg(all(unix, not(target_os = "linux")))]
-const fn drop_all_fs_read_caps() -> Result<(), Error> {
-    Ok(())
-}
-
 #[cfg(unix)]
 #[nativelink_test]
 async fn duplicate_comparison_propagates_permission_errors() -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "linux")]
     drop_all_fs_read_caps()?;
 
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {

@@ -1,0 +1,155 @@
+// Standalone size-partitioned zstd hub fixture, seeded from spinyfin/mono.
+// The release recipe replaces this with its live hub.json5 before testing.
+{
+  stores: [
+    {
+      name: "CAS_MAIN_STORE",
+      size_partitioning: {
+        size: 1048576,
+        lower_store: {
+          compression: {
+            compression_algorithm: {
+              zstd: {
+                temp_path: "${NL_HUB_DATA}/cas-zstd-small-stage-v1",
+                compression_level: 3,
+                max_compressed_upload_size: "512MiB",
+                max_recompression_size: 0,
+              },
+            },
+            backend: {
+              cache_metrics: {
+                cache_type: "cas_small",
+                backend: {
+                  filesystem: {
+                    content_path: "${NL_HUB_DATA}/cas-zstd-small-content-v1",
+                    temp_path: "${NL_HUB_DATA}/cas-zstd-small-tmp-v1",
+                    eviction_policy: { max_bytes: 300000000000 },
+                  },
+                },
+              },
+            },
+          },
+        },
+        upper_store: {
+          compression: {
+            compression_algorithm: {
+              zstd: {
+                temp_path: "${NL_HUB_DATA}/cas-zstd-large-stage-v1",
+                compression_level: 3,
+                max_compressed_upload_size: "512MiB",
+                max_recompression_size: 0,
+              },
+            },
+            backend: {
+              cache_metrics: {
+                cache_type: "cas_large",
+                backend: {
+                  filesystem: {
+                    content_path: "${NL_HUB_DATA}/cas-zstd-large-content-v1",
+                    temp_path: "${NL_HUB_DATA}/cas-zstd-large-tmp-v1",
+                    eviction_policy: { max_bytes: "${NL_HUB_CAS_LARGE_MAX_BYTES}" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      name: "AC_MAIN_STORE",
+      completeness_checking: {
+        backend: {
+          cache_metrics: {
+            cache_type: "ac",
+            backend: {
+              filesystem: {
+                content_path: "${NL_HUB_DATA}/ac-content",
+                temp_path: "${NL_HUB_DATA}/ac-tmp",
+                eviction_policy: { max_bytes: 20000000000 },
+              },
+            },
+          },
+        },
+        cas_store: { ref_store: { name: "CAS_MAIN_STORE" } },
+      },
+    },
+  ],
+  schedulers: [
+    {
+      name: "MAIN_SCHEDULER",
+      property_modifier: {
+        modifications: [
+          { replace: { name: "OSFamily", new_name: "requested-OSFamily" } },
+          { add: { name: "OSFamily", value: "macos" } },
+          { replace: { name: "requested-OSFamily", new_name: "OSFamily" } },
+        ],
+        scheduler: {
+          simple: {
+            supported_platform_properties: {
+              cpu_count: "minimum",
+              OSFamily: "exact",
+              "container-image": "priority",
+            },
+
+
+            worker_timeout_s: 30,
+
+            max_action_executing_timeout_s: 2700,
+
+            executing_sweep_interval_s: 30,
+
+            unacknowledged_kill_timeout_s: 60,
+
+            dispatch_ack_timeout_s: 20,
+
+            client_action_timeout_s: 60,
+
+            max_job_retries: 3,
+
+            max_worker_loss_retries: 6,
+
+            max_timeout_retries: 1,
+
+            no_worker_action_timeout_s: 120,
+
+            unsatisfiable_action_timeout_s: 300,
+          },
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      name: "public",
+      listener: { http: { socket_address: "${NL_HUB_CLIENT_LISTEN}" } },
+      services: {
+        cas: [{ cas_store: "CAS_MAIN_STORE" }],
+        ac: [{ ac_store: "AC_MAIN_STORE" }],
+        bytestream: [{ cas_store: "CAS_MAIN_STORE" }],
+        execution: [
+          {
+            cas_store: "CAS_MAIN_STORE",
+            scheduler: "MAIN_SCHEDULER",
+            execute_stream_heartbeat_s: 30,
+          },
+        ],
+        capabilities: [
+          { remote_execution: { scheduler: "MAIN_SCHEDULER" }, remote_cache_compression: true },
+        ],
+        health: {},
+      },
+    },
+    {
+      name: "worker_api",
+      listener: { http: { socket_address: "${NL_HUB_WORKER_LISTEN}" } },
+      services: { worker_api: { scheduler: "MAIN_SCHEDULER" } },
+    },
+    {
+      name: "admin",
+      listener: { http: { socket_address: "${NL_HUB_ADMIN_LISTEN}" } },
+      services: { admin: {}, health: {} },
+    },
+  ],
+  global: { max_open_files: 24576 },
+}

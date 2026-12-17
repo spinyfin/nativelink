@@ -1,0 +1,13 @@
+steps:
+  - label: "linux"
+    key: linux
+    command: bash .buildkite/steps/ci.sh linux
+    agents:
+      queue: bazel-any
+      os: linux
+
+  - label: "darwin"
+    key: darwin
+    command: bash .buildkite/steps/ci.sh darwin
+    agents:
+      queue: macos-arm64

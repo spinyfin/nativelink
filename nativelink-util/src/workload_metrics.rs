@@ -10,7 +10,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use opentelemetry::{KeyValue, global, metrics};
 use parking_lot::Mutex;
 
-/// Labels admitted during this hub process never get evicted/reused: OTel
+/// Labels admitted during this hub process never get evicted/reused: `OTel`
 /// cumulative instruments retain old attribute sets even after an LRU eviction.
 /// Overflow stays in "other"; missing/invalid metadata stays in "unknown".
 /// At most (256 + 2) * 3 platforms * 2 outcomes = 1548 sets per instrument.
@@ -72,7 +72,7 @@ impl LabelSet {
 
 /// Only routed execution platforms are accepted. Cache lookups have no Action;
 /// their platform comes from the correlated invocation tag, never the worker
-/// stored in a cached ActionResult (which may belong to a different client).
+/// stored in a cached `ActionResult` (which may belong to a different client).
 pub fn platform(value: &str) -> &'static str {
     match value {
         "macos" => "macos",
@@ -81,11 +81,11 @@ pub fn platform(value: &str) -> &'static str {
     }
 }
 
-/// Eight finite action types, classified from REAPI action_mnemonic. Bazel
-/// sends TestRunner for the whole test action: the test-setup.sh wrapper, the
+/// Eight finite action types, classified from REAPI `action_mnemonic`. Bazel
+/// sends `TestRunner` for the whole test action: the test-setup.sh wrapper, the
 /// test body and the separate XML-generation spawn are all "test", and this is
-/// whole-action time, not separate shell overhead. rules_apple signs under
-/// SignBinary, ProcessAndSign and BundleTreeApp (which also bundles).
+/// whole-action time, not separate shell overhead. `rules_apple` signs under
+/// `SignBinary`, `ProcessAndSign` and `BundleTreeApp` (which also bundles).
 pub fn action_type(mnemonic: &str) -> &'static str {
     let name = mnemonic.to_ascii_lowercase();
     if name.contains("test") {
@@ -116,9 +116,9 @@ pub fn action_type(mnemonic: &str) -> &'static str {
     }
 }
 
-/// tools/bazel tags correlated_invocations_id as
-/// nl/v1/<platform>/<source>/<UUID>. tool_invocation_id stays Bazel's UUID.
-/// Source is ci:<pipeline>:<step>, worker-pr, or developer:<machine>.
+/// tools/bazel tags `correlated_invocations_id` as
+/// `nl/v1/<platform>/<source>/<UUID>`. `tool_invocation_id` stays Bazel's UUID.
+/// Source is `ci:<pipeline>:<step>`, worker-pr, or `developer:<machine>`.
 /// Untagged clients are unknown, never silently called developer builds.
 pub fn invocation_source(metadata: &RequestMetadata) -> (&'static str, String) {
     let parts: Vec<_> = metadata.correlated_invocations_id.split('/').collect();
@@ -181,7 +181,7 @@ impl Projection {
 
     /// Export a reservation's counters at zero when it is admitted, so a new
     /// series usually exists before its first value is charged at release.
-    /// Prometheus increase() cannot see a series' first sample. Histograms have
+    /// Prometheus `increase()` cannot see a series' first sample. Histograms have
     /// no equivalent: recording zero would add a sample.
     fn declare(&self, attrs: &[KeyValue]) {
         self.actions.add(0, &Self::count_attrs(attrs, "executed"));
@@ -290,7 +290,11 @@ static QUEUE_WAIT: LazyLock<metrics::Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-pub fn queue_wait(properties: &HashMap<String, String>, since: SystemTime, now: SystemTime) {
+pub fn queue_wait<S: std::hash::BuildHasher>(
+    properties: &HashMap<String, String, S>,
+    since: SystemTime,
+    now: SystemTime,
+) {
     if since > SystemTime::UNIX_EPOCH
         && let Ok(duration) = now.duration_since(since)
     {
