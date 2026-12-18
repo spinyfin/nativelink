@@ -1,5 +1,36 @@
 # AGENTS.md
 
+## Spinyfin fork workflow
+
+Target the repository default branch, `v1.8.6-spinyfin`. Preserve the carried
+commit history and the `v1.8.6-spinyfin-port` tag. `SPINYFIN_PATCHES.md` records
+the carried changes, their motivation, and when they can be dropped.
+
+Build and test with Bazel only. Run `bash .buildkite/steps/ci.sh darwin` on
+macOS or `bash .buildkite/steps/ci.sh linux` on Linux from the repository root.
+These commands build `//:nativelink` with rustfmt and clippy checks and run the
+platform's release regression suites. Buildkite runs both on every fork PR;
+link a green Linux and macOS build before requesting review. Run `checkleft`
+with no flags before pushing. Never bypass checks or invalidate Bazel caches
+to diagnose a failure; fix its cause.
+
+The standalone `nativelink-service/tests/data/mono-hub.json5` fixture exercises
+the size-partitioned zstd hub without a mono checkout. Mono's release recipe
+replaces it with the live hub config before testing. Keep the fixture compatible
+when changing configuration fields, and keep deployment addresses, signing
+credentials, and production configuration in mono.
+
+Merge a fork change before a separate mono PR pins its merged commit SHA.
+Merging this fork does not deploy a binary. Mono owns signing, the cross-host
+hub canary, and independent worker and hub rollout approvals.
+
+Cube leases require no build-time setup. The cleanup hook runs only on free
+workspaces under disk pressure; never invoke it in a leased workspace. It checks
+Bazel's ownership marker, leaves busy servers intact, and preserves shared
+caches and other workspaces. Use `jj` for version control and `cube pr create`
+or `cube pr update` for publication. Inspect existing changes before repositioning
+a workspace and preserve unpublished work.
+
 A machine-readable map of the NativeLink repository for AI coding agents and new
 contributors. NativeLink is a high-performance remote build cache and execution
 platform (Remote Execution API), written in Rust.

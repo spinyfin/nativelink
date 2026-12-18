@@ -1,0 +1,9 @@
+# NativeLink needs no generated shims or builds when a workspace is leased.
+version: 1
+steps: []
+
+# Cube calls this only for a free workspace under disk pressure and prevents
+# leases during cleanup. Resolve the script from the current configuration,
+# since the free workspace may be at a revision that predates the hook.
+cleanup:
+  command: bash "$CUBE_CLEANUP_ROOT/.cube/cleanup-bazel-output-base.sh"

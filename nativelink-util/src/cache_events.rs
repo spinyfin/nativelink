@@ -56,7 +56,7 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
             .build(),
         age: meter.u64_histogram("hub.store.lru.age.seconds")
             .with_description("Age at capacity/LRU removal since last access (including has), or file insertion; startup access is seeded from filesystem atime")
-            .with_boundaries(vec![0.0, 1.0, 10.0, 60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 43200.0, 86400.0, 172800.0, 604800.0])
+            .with_boundaries(vec![0.0, 1.0, 10.0, 60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 43200.0, 86400.0, 172_800.0, 604_800.0])
             .build(),
         unknown_insert_age: meter.u64_counter("hub.store.lru.unknown.insert.age")
             .with_description("Capacity removals without a known insertion time; excluded from insertion-age observations")

@@ -488,7 +488,7 @@ where
     }
 
     /// Rejected uploads never entered the resident map. Only filesystem upload
-    /// paths call this, so startup cleanup and generic insert_if are not uploads.
+    /// paths call this, so startup cleanup and generic `insert_if` are not uploads.
     pub fn record_duplicate(&self, data: &T, reason: &'static str) {
         if let Some(attrs) = self.cache_size_attrs.get() {
             cache_events::publish(
