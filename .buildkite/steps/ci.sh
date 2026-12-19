@@ -67,6 +67,7 @@ if [[ "$platform" == linux ]]; then
     //nativelink-store:integration_tests/filesystem_store_test_test
     //nativelink-store:integration_tests/completeness_checking_store_test_test
     //nativelink-service:integration_tests/hub_cpu_default_test_test
+    //nativelink-service:integration_tests/hub_store_lookups_test_test
   )
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} "${tests[@]}"
   # The release gates worker staging/recovery separately on Linux because
