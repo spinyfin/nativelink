@@ -15,6 +15,7 @@
 use core::borrow::BorrowMut;
 use core::ops::Bound;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +31,7 @@ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::fs;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatusIndicator};
 use nativelink_util::metrics::{CACHE_METRICS, CACHE_TYPE, CacheMetricAttrs};
+use nativelink_util::store_lookups::{LookupResult, StoreLookups};
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo,
 };
@@ -41,6 +43,9 @@ pub struct CacheMetricsStore {
     cache_type: String,
     allow_remove: bool,
     attrs: CacheMetricAttrs,
+    lookups: StoreLookups,
+    /// Set once a wrapping store counts this cache's lookups itself.
+    lookups_claimed: AtomicBool,
 }
 
 impl CacheMetricsStore {
@@ -56,7 +61,21 @@ impl CacheMetricsStore {
             cache_type: spec.cache_type.clone(),
             allow_remove: spec.allow_remove,
             attrs: CacheMetricAttrs::new(&base_attrs),
+            lookups: StoreLookups::new(&base_attrs[0]),
+            lookups_claimed: AtomicBool::new(false),
         })
+    }
+
+    /// Hands this cache's `hub.store.lookups` counting to a wrapping store,
+    /// which knows the answer the client gets where this one does not. From
+    /// then on this store counts no lookups of its own.
+    pub fn claim_lookups(&self) -> StoreLookups {
+        self.lookups_claimed.store(true, Ordering::Relaxed);
+        self.lookups.clone()
+    }
+
+    fn own_lookups(&self) -> Option<&StoreLookups> {
+        (!self.lookups_claimed.load(Ordering::Relaxed)).then_some(&self.lookups)
     }
 
     fn duration_ms(start: Instant) -> f64 {
@@ -149,6 +168,10 @@ impl StoreDriver for CacheMetricsStore {
     ) -> Result<(), Error> {
         let start = Instant::now();
         let result = self.backend.has_with_results(keys, results).await;
+        if let Some(lookups) = self.own_lookups() {
+            let checked = result.as_ref().map(|()| &*results).map_err(|_| ());
+            lookups.record_exists(checked, keys.len());
+        }
         if result.is_ok() {
             let hits = results.iter().filter(|result| result.is_some()).count();
             let misses = results.len().saturating_sub(hits);
@@ -267,10 +290,19 @@ impl StoreDriver for CacheMetricsStore {
         length: Option<u64>,
     ) -> Result<(), Error> {
         let start = Instant::now();
+        let written_before = writer.get_bytes_written();
         let result = self
             .backend
             .get_part(key, writer.borrow_mut(), offset, length)
             .await;
+        if let Some(lookups) = self.own_lookups() {
+            let outcome = match &result {
+                Ok(()) => LookupResult::Hit,
+                Err(err) if err.code == Code::NotFound => LookupResult::Miss,
+                Err(_) => LookupResult::Error,
+            };
+            lookups.record_read(outcome, writer.get_bytes_written() - written_before);
+        }
         match &result {
             Ok(()) => {
                 CACHE_METRICS.cache_operations.add(1, self.attrs.read_hit());
