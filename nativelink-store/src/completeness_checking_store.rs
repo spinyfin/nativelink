@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::borrow::BorrowMut;
 use core::pin::Pin;
 use core::{iter, mem};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics_utils::CounterWithTime;
+use nativelink_util::store_lookups::{LookupResult, StoreLookups};
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
@@ -35,6 +37,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::ac_utils::{get_and_decode_digest, get_size_and_decode_digest};
+use crate::cache_metrics_store::CacheMetricsStore;
 
 /// Given a proto action result, return all relevant digests and
 /// output directories that need to be checked.
@@ -110,6 +113,9 @@ async fn check_output_directories<'a>(
 pub struct CompletenessCheckingStore {
     cas_store: Store,
     ac_store: Store,
+    /// Action cache lookup counters, taken over from a `cache_metrics` backend:
+    /// only here is it known whether a stored result can be served.
+    lookups: Option<StoreLookups>,
 
     #[metric(help = "Incomplete entries hit in CompletenessCheckingStore")]
     incomplete_entries_counter: CounterWithTime,
@@ -119,9 +125,13 @@ pub struct CompletenessCheckingStore {
 
 impl CompletenessCheckingStore {
     pub fn new(ac_store: Store, cas_store: Store) -> Arc<Self> {
+        let lookups = ac_store
+            .downcast_ref::<CacheMetricsStore>(None)
+            .map(CacheMetricsStore::claim_lookups);
         Arc::new(Self {
             cas_store,
             ac_store,
+            lookups,
             incomplete_entries_counter: CounterWithTime::default(),
             complete_entries_counter: CounterWithTime::default(),
         })
@@ -357,7 +367,12 @@ impl StoreDriver for CompletenessCheckingStore {
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
-        self.inner_has_with_results(keys, results).await
+        let result = self.inner_has_with_results(keys, results).await;
+        if let Some(lookups) = &self.lookups {
+            let checked = result.as_ref().map(|()| &*results).map_err(|_| ());
+            lookups.record_exists(checked, keys.len());
+        }
+        result
     }
 
     async fn update(
@@ -376,17 +391,32 @@ impl StoreDriver for CompletenessCheckingStore {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
-        let results = &mut [None];
-        self.inner_has_with_results(&[key.borrow()], results)
-            .await
-            .err_tip(|| "when calling CompletenessCheckingStore::get_part")?;
-        if results[0].is_none() {
-            return Err(make_err!(
-                Code::NotFound,
-                "Digest found, but not all parts were found in CompletenessCheckingStore::get_part"
-            ));
+        let written_before = writer.get_bytes_written();
+        let result = async {
+            let results = &mut [None];
+            self.inner_has_with_results(&[key.borrow()], results)
+                .await
+                .err_tip(|| "when calling CompletenessCheckingStore::get_part")?;
+            if results[0].is_none() {
+                return Err(make_err!(
+                    Code::NotFound,
+                    "Digest found, but not all parts were found in CompletenessCheckingStore::get_part"
+                ));
+            }
+            self.ac_store
+                .get_part(key, writer.borrow_mut(), offset, length)
+                .await
         }
-        self.ac_store.get_part(key, writer, offset, length).await
+        .await;
+        if let Some(lookups) = &self.lookups {
+            let outcome = match &result {
+                Ok(()) => LookupResult::Hit,
+                Err(err) if err.code == Code::NotFound => LookupResult::Miss,
+                Err(_) => LookupResult::Error,
+            };
+            lookups.record_read(outcome, writer.get_bytes_written() - written_before);
+        }
+        result
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {

@@ -22,3 +22,4 @@ Base: [v1.8.6](https://github.com/TraceMachina/nativelink/tree/37f3b206a8e6d5561
 | cache-events-core | nativelink-util | `031cc8e41bc6` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
 | cache-events-stores | nativelink-store | `bb6b88fa3b75` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
 | cache-events-tests | nativelink-store, nativelink-util | `01056fb0cf95` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
+| store-lookups | nativelink-service, nativelink-store, nativelink-util | `0da7118cac18` | Per-store hit, miss and served-byte counts for the hub dashboard | Fork only for now | a release reports the same counts, or the dashboard stops using them |
