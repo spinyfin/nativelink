@@ -44,6 +44,7 @@ rust_library(
         "src/resource_info.rs",
         "src/retry.rs",
         "src/shutdown_guard.rs",
+        "src/store_lookups.rs",
         "src/store_trait.rs",
         "src/task.rs",
         "src/telemetry.rs",

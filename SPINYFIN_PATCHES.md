@@ -23,3 +23,4 @@ Base: [v1.8.6](https://github.com/TraceMachina/nativelink/tree/37f3b206a8e6d5561
 | cache-events-stores | nativelink-store | `bb6b88fa3b75` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
 | cache-events-tests | nativelink-store, nativelink-util | `01056fb0cf95` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
 | hub-cpu-default-test | nativelink-service | `9f16251a5631` | Regression tests for hub.json5 default cpu_count=1 and OSFamily routing | Fork only (tests mono's hub.json5) | hub.json5 scheduler tests move elsewhere |
+| store-lookups | nativelink-service, nativelink-store, nativelink-util | `8b752f1fb324` | Per-store hit, miss and served-byte counts for the hub dashboard | Fork only for now | a release reports the same counts, or the dashboard stops using them |
