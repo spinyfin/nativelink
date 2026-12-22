@@ -3124,7 +3124,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 return;
             };
             store.test_hooks.unlink_before_lock.wait_if_held().await;
-            let _write_guard = store.index_write.lock().await;
+            let write_guard = store.index_write.lock().await;
             // A newer write supersedes this invalidation, including a clean
             // shutdown write that completed before this task was scheduled.
             if store.index_generation.load(Ordering::Acquire) == generation
@@ -3137,7 +3137,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     "Failed to unlink stale persisted filesystem index"
                 );
             }
-            drop(_write_guard);
+            drop(write_guard);
             store.test_hooks.unlink_finished.wait_if_held().await;
         });
     }
@@ -3208,7 +3208,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 block_size,
                 next_gen,
                 to_persist,
-                fingerprints,
+                &fingerprints,
                 || {
                     cancel_epoch.is_some_and(|epoch| {
                         shutdown_requested.load(Ordering::Acquire)
@@ -3245,7 +3245,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 {
                     self.live_index_valid.store(false, Ordering::SeqCst);
                     self.unlink_persisted_index(self.index_generation.load(Ordering::Acquire));
-                    return;
                 }
             }
             Ok(None) => {

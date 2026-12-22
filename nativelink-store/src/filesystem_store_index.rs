@@ -449,7 +449,7 @@ pub(crate) fn write_persisted_index_sync(
     block_size: u64,
     next_generation: u64,
     entries_mru_to_lru: Vec<EntryToPersist>,
-    fingerprints: [DirFingerprint; 5],
+    fingerprints: &[DirFingerprint; 5],
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Option<usize>, Error> {
     if content_path == temp_path {
@@ -527,7 +527,7 @@ pub(crate) fn write_persisted_index_sync(
         .and_then(|()| writer.write_all(&block_size.to_le_bytes()))
         .and_then(|()| writer.write_all(&next_generation.to_le_bytes()))
         .and_then(|()| {
-            for fp in &fingerprints {
+            for fp in fingerprints {
                 writer.write_all(&fp.to_bytes())?;
             }
             Ok(())
@@ -603,7 +603,7 @@ pub(crate) fn write_persisted_index_sync(
     // Confirm content directories did not change while writing.
     let after_fingerprints = capture_content_fingerprints(content_path)
         .map_err(|e| Error::from(e).append("Failed re-checking content fingerprints"))?;
-    if fingerprints != after_fingerprints {
+    if *fingerprints != after_fingerprints {
         drop(fs::remove_file(&tmp_file_path));
         return Err(make_err!(
             Code::Aborted,
