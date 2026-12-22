@@ -1083,6 +1083,7 @@ pub struct FilesystemStoreTestHooks {
     cold_scan_after_insert: Arc<TestBarrier>,
     emplace_after_rename: Arc<TestBarrier>,
     observe_cold_scan: Arc<AtomicBool>,
+    reopen_cold_scan_dir: Arc<AtomicBool>,
     cold_scan_observed: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
     cold_scan_skipped_live: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
     hydration_after_prepare: Arc<TestBarrier>,
@@ -1105,6 +1106,7 @@ impl Default for FilesystemStoreTestHooks {
             cold_scan_after_insert: Arc::new(TestBarrier::new()),
             emplace_after_rename: Arc::new(TestBarrier::new()),
             observe_cold_scan: Arc::new(AtomicBool::new(false)),
+            reopen_cold_scan_dir: Arc::new(AtomicBool::new(false)),
             cold_scan_observed: Arc::new(parking_lot::Mutex::new(Vec::new())),
             cold_scan_skipped_live: Arc::new(parking_lot::Mutex::new(Vec::new())),
             hydration_after_prepare: Arc::new(TestBarrier::new()),
@@ -1256,11 +1258,27 @@ impl FilesystemStoreTestHooks {
         self.observe_cold_scan.store(true, Ordering::Release);
     }
 
+    /// After the next `hold_cold_scan_before_readdir` resume, replace the
+    /// current directory iterator with a fresh `read_dir`. Use this when a
+    /// test publishes a file while the scan is paused so discovery does not
+    /// depend on an already-consumed iterator yielding a rename.
+    pub fn reopen_cold_scan_dir_on_resume(&self) {
+        self.reopen_cold_scan_dir.store(true, Ordering::Release);
+    }
+
+    fn consume_reopen_cold_scan_dir(&self) -> bool {
+        self.reopen_cold_scan_dir.swap(false, Ordering::AcqRel)
+    }
+
     pub fn cold_scan_observed(&self, key: &StoreKey<'_>, generation: u64) -> bool {
         self.cold_scan_observed
             .lock()
             .iter()
             .any(|(observed_key, observed_gen)| observed_key == key && *observed_gen == generation)
+    }
+
+    pub fn cold_scan_observed_entries(&self) -> Vec<(StoreKey<'static>, u64)> {
+        self.cold_scan_observed.lock().clone()
     }
 
     pub fn cold_scan_skipped_live(&self, key: &StoreKey<'_>, generation: u64) -> bool {
@@ -2210,6 +2228,22 @@ async fn cold_scan_inner<Fe: FileEntry>(
             if store.shutdown_requested.load(Ordering::Acquire) {
                 completed_all = false;
                 break 'dirs;
+            }
+            if store.test_hooks.consume_reopen_cold_scan_dir() {
+                let path_root = open_dir.path_root.clone();
+                let path_for_err = path_root.clone();
+                drop(store);
+                let reopened = spawn_blocking!("filesystem_store_reopen_scan_dir", move || {
+                    std::fs::read_dir(&path_root)
+                })
+                .await
+                .err_tip(|| "Failed joining filesystem store reopen scan dir")?
+                .map_err(|err| {
+                    Error::from(err)
+                        .append(format!("Failed reopening {path_for_err} for cold scan"))
+                })?;
+                open_dir.read_dir = reopened;
+                continue;
             }
             if store.test_hooks.consume_cold_scan_readdir_failure() {
                 return Err(make_err!(

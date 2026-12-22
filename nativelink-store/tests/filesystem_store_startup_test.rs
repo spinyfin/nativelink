@@ -1159,6 +1159,7 @@ async fn cold_scan_keeps_file_published_by_concurrent_reupload_of_removed_key() 
 
     let hooks = FilesystemStoreTestHooks::default();
     hooks.hold_cold_scan_before_readdir();
+    hooks.reopen_cold_scan_dir_on_resume();
     hooks.hold_emplace_after_rename();
     hooks.set_cold_scan_readdir_chunk(16);
     let store =
@@ -1479,6 +1480,7 @@ async fn cold_scan_does_not_retire_live_upload_when_removed_after_rename() -> Re
     let hooks = FilesystemStoreTestHooks::default();
     hooks.capture_cold_scan_observations();
     hooks.hold_cold_scan_before_readdir();
+    hooks.reopen_cold_scan_dir_on_resume();
     hooks.hold_cold_scan_after_insert();
     hooks.hold_emplace_after_rename();
     hooks.set_cold_scan_readdir_chunk(16);
@@ -1511,11 +1513,13 @@ async fn cold_scan_does_not_retire_live_upload_when_removed_after_rename() -> Re
     .expect("cold scan did not reach post-insert");
     assert!(
         hooks.cold_scan_observed(&target_key, published_generation),
-        "cold scan must observe the published generation while the upload is paused"
+        "cold scan must observe the published generation while the upload is paused; saw {:?}",
+        hooks.cold_scan_observed_entries()
     );
     assert!(
         hooks.cold_scan_skipped_live(&target_key, published_generation),
-        "cold scan must skip the live-emplaced generation rather than insert a second Arc"
+        "cold scan must skip the live-emplaced generation rather than insert a second Arc; saw {:?}",
+        hooks.cold_scan_observed_entries()
     );
     assert!(
         !upload_task.is_finished(),
