@@ -74,9 +74,11 @@ struct Args {
 async fn inner_main(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    shutdown_rx: broadcast::Receiver<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
 ) -> Result<(), Error> {
-    let server = nativelink::build_server(cfg, shutdown_tx, scheduler_shutdown_tx).await?;
+    let server =
+        nativelink::build_server(cfg, shutdown_tx, shutdown_rx, scheduler_shutdown_tx).await?;
 
     let result = select! {
         result = try_join_all(server.root_futures) => result.map(|_| ()),
@@ -166,10 +168,10 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     ))?;
     set_default_digest_size_health_check(global_cfg.default_digest_size_health_check)?;
 
-    // Initiates the shutdown process by broadcasting the shutdown signal via the `oneshot::Sender` to all listeners.
-    // Each listener will perform its cleanup and then drop its `oneshot::Sender`, signaling completion.
-    // Once all `oneshot::Sender` instances are dropped, the worker knows it can safely terminate.
-    let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
+    // Keep the initial receiver so a SIGTERM that arrives before
+    // `build_server` polls it is queued instead of dropped. That
+    // receiver is the one `build_server` waits on.
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
     #[cfg(target_family = "unix")]
     let shutdown_tx_clone = shutdown_tx.clone();
     #[cfg(target_family = "unix")]
@@ -211,7 +213,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     runtime
         .block_on(async {
             trace_span!("main")
-                .in_scope(|| async { inner_main(cfg, shutdown_tx, scheduler_shutdown_tx).await })
+                .in_scope(|| async {
+                    inner_main(cfg, shutdown_tx, shutdown_rx, scheduler_shutdown_tx).await
+                })
                 .await
         })
         .err_tip(|| "main() function failed")?;
