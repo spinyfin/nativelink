@@ -18,11 +18,14 @@
 //! - `nativelink-config/examples/linux_test_spot_spillover.json5` loads with
 //!   the safe default-off isolation contract.
 
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use async_trait::async_trait;
 use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::cas_server::{
@@ -33,8 +36,9 @@ use nativelink_config::schedulers::{
     PropertyModifierSpec, PropertyType, SchedulerSpec, SimpleSpec, SpotSpilloverSpec,
 };
 use nativelink_config::stores::{MemorySpec, StoreSpec};
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::Execution;
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property as ProtoProperty;
 use nativelink_proto::build::bazel::remote::execution::v2::{
@@ -60,12 +64,19 @@ use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, TypeUrl, WorkerId};
+use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::UpdateOperationType;
-use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::origin_event::{
+    BAZEL_METADATA_KEY, BAZEL_REQUESTMETADATA_HEADER, request_metadata_to_baggage,
+};
+use nativelink_util::platform_properties::{LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE};
+use nativelink_util::store_trait::{
+    RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+};
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt};
@@ -77,7 +88,111 @@ use tonic::metadata::MetadataValue;
 
 const INSTANCE_NAME: &str = "main";
 const BASE_TIME_S: u64 = 50_000;
-const REQUEST_METADATA_BIN_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
+
+/// AC store whose `get_part` waits until `release` so two Execute calls can
+/// share one in-flight `CacheLookupScheduler` lookup.
+#[derive(Debug, MetricsComponent)]
+struct GatedAcStore {
+    open: AtomicBool,
+    waiters: AtomicUsize,
+    gate: Notify,
+}
+
+impl GatedAcStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: AtomicBool::new(true),
+            waiters: AtomicUsize::new(0),
+            gate: Notify::new(),
+        })
+    }
+
+    fn waiter_count(&self) -> usize {
+        self.waiters.load(Ordering::SeqCst)
+    }
+
+    fn hold(&self) {
+        self.waiters.store(0, Ordering::SeqCst);
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+        self.gate.notify_waiters();
+    }
+
+    async fn wait_closed(&self) {
+        if self.open.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.gate.notified();
+        if self.open.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[async_trait]
+impl StoreDriver for GatedAcStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        _keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        results.fill(None);
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _reader: DropCloserReadHalf,
+        _size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        Err(make_err!(
+            Code::Unimplemented,
+            "gated AC store is read-only"
+        ))
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _writer: &mut DropCloserWriteHalf,
+        _offset: u64,
+        _length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        self.wait_closed().await;
+        Err(make_err!(Code::NotFound, "gated AC miss"))
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(
+        self: Arc<Self>,
+        _callback: Arc<dyn RemoveItemCallback>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(GatedAcStore);
 
 struct EndToEndFixture {
     execution_server: ExecutionServer,
@@ -91,6 +206,13 @@ struct EndToEndFixture {
 async fn make_end_to_end_fixture(
     extra_modifications: Vec<PropertyModification>,
 ) -> Result<EndToEndFixture, Error> {
+    make_end_to_end_fixture_with_ac(extra_modifications, None).await
+}
+
+async fn make_end_to_end_fixture_with_ac(
+    extra_modifications: Vec<PropertyModification>,
+    ac_store: Option<Store>,
+) -> Result<EndToEndFixture, Error> {
     MockClock::set_time(Duration::from_secs(BASE_TIME_S));
     let store_manager = Arc::new(StoreManager::new());
     let cas_store = store_factory(
@@ -99,12 +221,17 @@ async fn make_end_to_end_fixture(
         None,
     )
     .await?;
-    let ac_store = store_factory(
-        &StoreSpec::Memory(MemorySpec::default()),
-        &store_manager,
-        None,
-    )
-    .await?;
+    let ac_store = match ac_store {
+        Some(store) => store,
+        None => {
+            store_factory(
+                &StoreSpec::Memory(MemorySpec::default()),
+                &store_manager,
+                None,
+            )
+            .await?
+        }
+    };
     store_manager.add_store("CAS_MAIN_STORE", cas_store.clone())?;
     store_manager.add_store("AC_MAIN_STORE", ac_store.clone())?;
 
@@ -326,7 +453,7 @@ fn make_execute_req(action_digest: DigestInfo) -> ExecuteRequest {
     }
 }
 
-async fn execute_with_baggage(
+async fn execute_with_baggage_pending(
     fixture: &EndToEndFixture,
     action_digest: DigestInfo,
     mnemonic: Option<&str>,
@@ -340,7 +467,7 @@ async fn execute_with_baggage(
             ..RequestMetadata::default()
         };
         req.metadata_mut().insert_bin(
-            REQUEST_METADATA_BIN_HEADER,
+            BAZEL_REQUESTMETADATA_HEADER,
             MetadataValue::from_bytes(&metadata.encode_to_vec()),
         );
         let ctx = Context::current_with_baggage(vec![KeyValue::new(
@@ -356,13 +483,22 @@ async fn execute_with_baggage(
         fixture.execution_server.execute(req).await
     }
     .map_err(Error::from)?;
+    Ok(resp.into_inner())
+}
+
+async fn execute_with_baggage(
+    fixture: &EndToEndFixture,
+    action_digest: DigestInfo,
+    mnemonic: Option<&str>,
+) -> Result<<ExecutionServer as Execution>::ExecuteStream, Error> {
+    let stream = execute_with_baggage_pending(fixture, action_digest, mnemonic).await?;
     // Yield so CacheLookupScheduler's background task forwards the miss to
     // SimpleScheduler before we run a synchronous match pass.
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     fixture.simple.do_try_match_for_test().await?;
-    Ok(resp.into_inner())
+    Ok(stream)
 }
 
 async fn execute_with_forged_baggage_and_header(
@@ -375,7 +511,7 @@ async fn execute_with_forged_baggage_and_header(
     let mut req = Request::new(make_execute_req(action_digest));
     if let Some(bytes) = header_bytes {
         req.metadata_mut().insert_bin(
-            REQUEST_METADATA_BIN_HEADER,
+            BAZEL_REQUESTMETADATA_HEADER,
             MetadataValue::from_bytes(bytes),
         );
     }
@@ -409,7 +545,7 @@ async fn execute_with_grpc_header_bytes(
     MockClock::advance(Duration::from_millis(1));
     let mut req = Request::new(make_execute_req(action_digest));
     req.metadata_mut().insert_bin(
-        REQUEST_METADATA_BIN_HEADER,
+        BAZEL_REQUESTMETADATA_HEADER,
         MetadataValue::from_bytes(raw_metadata_bytes),
     );
     let resp = fixture
@@ -879,14 +1015,7 @@ async fn preserves_action_digest_cache_key_inflight_dedup_and_local_pins() -> Re
     Ok(())
 }
 
-fn first_worker_value(props: &HashMap<String, WorkerProperty>, key: &str) -> Option<String> {
-    match props.get(key)? {
-        WorkerProperty::Values(values) => values.first().cloned(),
-        WorkerProperty::QueryCmd(_) => None,
-    }
-}
-
-fn worker_props_as_strings(props: &HashMap<String, WorkerProperty>) -> HashMap<String, String> {
+fn worker_property_values(props: &HashMap<String, WorkerProperty>) -> HashMap<String, String> {
     props
         .iter()
         .filter_map(|(key, property)| match property {
@@ -933,50 +1062,50 @@ async fn example_spot_spillover_config_parses_with_safe_default_off_contract() -
     );
     assert!(spillover.quarantine_on_connect);
     validate_spot_spillover_spec(&spillover, Some(&props))?;
-    scheduler_factory(&SchedulerSpec::Simple(simple), &StoreManager::new(), None)
-        .await
-        .err_tip(|| "Example SimpleSpec must pass production scheduler validation")?;
+    let (_, maybe_workers, _) =
+        scheduler_factory(&SchedulerSpec::Simple(simple), &StoreManager::new(), None)
+            .await
+            .err_tip(|| "Example SimpleSpec must pass production scheduler validation")?;
+    let worker_scheduler = maybe_workers.expect("example simple scheduler exposes workers");
 
     let workers = config.workers.expect("workers configured");
-    let mut registered_spot_hosts = Vec::new();
     let mut local_count = 0usize;
     for worker_cfg in &workers {
         let WorkerConfig::Local(local) = worker_cfg;
-        let raw = worker_props_as_strings(&local.platform_properties);
-        let tier = first_worker_value(&local.platform_properties, "worker_tier")
-            .expect("worker_tier present");
-        let host = first_worker_value(&local.platform_properties, "worker-host")
-            .expect("worker-host present");
-        match tier.as_str() {
-            "local" => {
-                local_count += 1;
-                assert_eq!(
-                    first_worker_value(&local.platform_properties, "local_only").as_deref(),
-                    Some("1")
-                );
-                assert!(
-                    !spillover.spot_hosts.contains(&host),
-                    "static worker-host {host} must not be listed in spot_hosts"
-                );
-            }
-            "spot" => {
-                assert!(
-                    !raw.contains_key("local_only"),
-                    "Spot worker {host} must omit local_only"
-                );
-                assert!(
-                    spillover.spot_hosts.contains(&host),
-                    "Spot worker-host {host} must be listed in spot_hosts"
-                );
-                registered_spot_hosts.push(host);
-            }
-            other => panic!("Unexpected worker_tier {other}"),
+        let raw = worker_property_values(&local.platform_properties);
+        if raw.get("worker_tier").map(String::as_str) == Some("local") {
+            local_count += 1;
+            assert_eq!(
+                raw.get(LOCAL_ONLY_PROPERTY).map(String::as_str),
+                Some(LOCAL_ONLY_VALUE),
+                "static local workers must advertise local_only=1"
+            );
         }
+        let platform_properties = worker_scheduler
+            .get_platform_property_manager()
+            .make_platform_properties(raw)?;
+        let worker_id = WorkerId(local.name.clone());
+        let (tx, mut rx) = mpsc::channel(64);
+        let worker = Worker::new(
+            worker_id,
+            platform_properties,
+            tx,
+            MockClock::time().as_secs(),
+            local.max_inflight_tasks,
+        );
+        worker_scheduler
+            .add_worker(worker)
+            .await
+            .err_tip(|| format!("example worker {} must be accepted", local.name))?;
+        let initial = rx
+            .recv()
+            .await
+            .err_tip(|| "Expected initial ConnectionResult")?;
+        assert!(matches!(
+            initial.update,
+            Some(update_for_worker::Update::ConnectionResult(_))
+        ));
     }
-    registered_spot_hosts.sort();
-    let mut expected_hosts = spillover.spot_hosts.clone();
-    expected_hosts.sort();
-    assert_eq!(registered_spot_hosts, expected_hosts);
     assert!(
         local_count >= 1,
         "example must register a static local worker"
@@ -1113,4 +1242,98 @@ async fn ineligible_joiner_cannot_inherit_spot_admission() -> Result<(), Error> 
     let _test_queued = execute_with_baggage(&fixture, shared_queued, Some("TestRunner")).await?;
     assert_empty(&mut rx_spot);
     Ok(())
+}
+
+async fn inflight_cache_lookup_join_never_reaches_spot(eligible_first: bool) -> Result<(), Error> {
+    let gated = GatedAcStore::new();
+    let fixture =
+        make_end_to_end_fixture_with_ac(Vec::new(), Some(Store::new(gated.clone()))).await?;
+    let (_local, mut rx_local) = add_worker(&fixture, "linux-local-1", "linux", "local", 1).await?;
+
+    let fill = upload_test_action(
+        &fixture.cas_store,
+        if eligible_first {
+            "inflight-fill-eligible-first"
+        } else {
+            "inflight-fill-ineligible-first"
+        },
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _fill_stream = execute_with_baggage(&fixture, fill, Some("CppCompile")).await?;
+    drop(recv_start(&mut rx_local));
+    gated.hold();
+
+    let shared = upload_test_action(
+        &fixture.cas_store,
+        if eligible_first {
+            "inflight-shared-eligible-first"
+        } else {
+            "inflight-shared-ineligible-first"
+        },
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let (first_mnemonic, second_mnemonic) = if eligible_first {
+        ("TestRunner", "CppCompile")
+    } else {
+        ("CppCompile", "TestRunner")
+    };
+
+    let first_fut = execute_with_baggage_pending(&fixture, shared, Some(first_mnemonic));
+    tokio::pin!(first_fut);
+    let started = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut first_fut => {
+                drop(result);
+                panic!("first Execute returned before the gated AC lookup waited");
+            }
+            () = tokio::task::yield_now() => {
+                if gated.waiter_count() > 0 {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "first Execute must reach the gated AC store"
+                );
+            }
+        }
+    }
+    let second_fut = execute_with_baggage_pending(&fixture, shared, Some(second_mnemonic));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        gated.waiter_count(),
+        1,
+        "second Execute must join the in-flight cache lookup"
+    );
+    gated.release();
+    let (first, second) = tokio::join!(first_fut, second_fut);
+    let _first = first?;
+    let _second = second?;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    // Register Spot only after both clients have been forwarded through the
+    // shared lookup so matching cannot dispatch the first eligible request
+    // before the ineligible join restricts the queued operation.
+    let (_spot, mut rx_spot) = add_worker(&fixture, "az-spot-1", "linux", "spot", 8).await?;
+    fixture.simple.do_try_match_for_test().await?;
+    assert_empty(&mut rx_spot);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn inflight_cache_lookup_eligible_then_ineligible_stays_off_spot() -> Result<(), Error> {
+    inflight_cache_lookup_join_never_reaches_spot(true).await
+}
+
+#[nativelink_test]
+async fn inflight_cache_lookup_ineligible_then_eligible_stays_off_spot() -> Result<(), Error> {
+    inflight_cache_lookup_join_never_reaches_spot(false).await
 }

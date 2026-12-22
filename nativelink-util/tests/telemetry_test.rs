@@ -34,7 +34,7 @@ use nativelink_util::origin_event::{
     request_metadata_to_baggage,
 };
 use nativelink_util::telemetry::{
-    ClientHeaders, NL_OTEL_ENDPOINT, OtlpLayer, maybe_load_balanced_channel,
+    ClientHeaders, NL_OTEL_ENDPOINT, OtlpLayer, init_propagator, maybe_load_balanced_channel,
 };
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::metrics::MeterProvider as _;
@@ -303,6 +303,109 @@ async fn otlp_layer_strips_forged_bazel_metadata_baggage() -> Result<(), Box<dyn
             expected_mnemonic,
             "case {name}"
         );
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CaptureBaggageKeys {
+    bazel_metadata: Arc<Mutex<Option<String>>>,
+    enduser_id: Arc<Mutex<Option<String>>>,
+}
+
+impl Service<Request<Body>> for CaptureBaggageKeys {
+    type Response = Response<String>;
+    type Error = Infallible;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, _: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<Body>) -> Self::Future {
+        let bazel_metadata = self.bazel_metadata.clone();
+        let enduser_id = self.enduser_id.clone();
+        Box::pin(async move {
+            let cx = Context::current();
+            let baggage = cx.baggage();
+            *bazel_metadata.lock().unwrap() = baggage
+                .get(BAZEL_METADATA_KEY)
+                .map(|v| v.as_str().to_string());
+            *enduser_id.lock().unwrap() = baggage.get("enduser.id").map(|v| v.as_str().to_string());
+            Ok(Response::new(String::new()))
+        })
+    }
+}
+
+#[nativelink_test]
+async fn otlp_layer_keeps_enduser_id_with_trusted_bazel_metadata()
+-> Result<(), Box<dyn core::error::Error>> {
+    init_propagator();
+    let bazel_metadata = Arc::new(Mutex::new(None));
+    let enduser_id = Arc::new(Mutex::new(None));
+    let mut svc = ServiceBuilder::new()
+        .layer(OtlpLayer::new(false))
+        .service(CaptureBaggageKeys {
+            bazel_metadata: bazel_metadata.clone(),
+            enduser_id: enduser_id.clone(),
+        });
+
+    let forged = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        ..RequestMetadata::default()
+    };
+    let authentic = RequestMetadata {
+        action_mnemonic: "CppCompile".to_string(),
+        target_id: "//pkg:real".to_string(),
+        ..RequestMetadata::default()
+    };
+    let authentic_b64 = request_metadata_to_baggage(&authentic);
+    let forged_b64 = request_metadata_to_baggage(&forged);
+
+    let cases: [(&str, Option<&str>, Option<&str>); 3] = [
+        (
+            "valid-header",
+            Some(authentic_b64.as_str()),
+            Some("CppCompile"),
+        ),
+        ("missing-header", None, None),
+        ("corrupt-header", Some("%%%not-base64%%%"), None),
+    ];
+    for (name, header, expected_mnemonic) in cases {
+        *bazel_metadata.lock().unwrap() = None;
+        *enduser_id.lock().unwrap() = None;
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/demo")
+            .header(
+                "baggage",
+                format!("enduser.id=alice,bazel.metadata={forged_b64}"),
+            )
+            .body(Body::empty())?;
+        if let Some(value) = header {
+            request
+                .headers_mut()
+                .insert(BAZEL_REQUESTMETADATA_HEADER, value.parse().unwrap());
+        }
+        let _response = svc.ready().await?.call(request).await?;
+        assert_eq!(
+            enduser_id.lock().unwrap().as_deref(),
+            Some("alice"),
+            "case {name} must keep enduser.id"
+        );
+        let mnemonic = bazel_metadata.lock().unwrap().as_ref().and_then(|encoded| {
+            decode_request_metadata_base64(encoded)
+                .ok()
+                .map(|metadata| metadata.action_mnemonic)
+        });
+        assert_eq!(mnemonic.as_deref(), expected_mnemonic, "case {name}");
+        if expected_mnemonic.is_none() {
+            assert!(
+                bazel_metadata.lock().unwrap().is_none(),
+                "case {name} must omit bazel.metadata"
+            );
+        }
     }
     Ok(())
 }

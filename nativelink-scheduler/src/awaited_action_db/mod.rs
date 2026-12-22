@@ -17,6 +17,7 @@ use core::ops::Bound;
 use core::time::Duration;
 use std::sync::Arc;
 
+pub(crate) use awaited_action::SpotJoinReconciliation;
 pub use awaited_action::{AwaitedAction, AwaitedActionSortKey, PersistedSortKey};
 use futures::{Future, Stream};
 use nativelink_error::{Error, ResultExt, make_input_err};

@@ -78,9 +78,9 @@ pub fn context_with_trusted_request_metadata(
     metadata: Option<&RequestMetadata>,
 ) -> Context {
     let mut baggage = Baggage::default();
-    for (key, (value, _metadata)) in cx.baggage() {
+    for (key, (value, metadata)) in cx.baggage() {
         if key.as_str() != BAZEL_METADATA_KEY {
-            baggage.insert(key.clone(), value.clone());
+            baggage.insert_with_metadata(key.clone(), value.clone(), metadata.clone());
         }
     }
     if let Some(metadata) = metadata {

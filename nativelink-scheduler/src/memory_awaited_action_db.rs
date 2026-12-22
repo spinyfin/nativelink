@@ -36,7 +36,7 @@ use tracing::{debug, error};
 
 use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    SortedAwaitedAction, SortedAwaitedActionState,
+    SortedAwaitedAction, SortedAwaitedActionState, SpotJoinReconciliation,
 };
 
 /// Number of events to process per cycle.
@@ -746,11 +746,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     ) -> Result<MemoryAwaitedActionSubscriber<I, NowFn>, Error> {
         // Check to see if the action is already known and subscribe if it is.
         let subscription_result = self
-            .try_subscribe(
-                &client_operation_id,
-                &action_info,
-                action_info.priority,
-            )
+            .try_subscribe(&client_operation_id, &action_info, action_info.priority)
             .await
             .err_tip(|| "In AwaitedActionDb::subscribe_or_add_action");
         let action_info = match subscription_result {
@@ -865,26 +861,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             tx.borrow()
         );
 
-        let mut restricted = false;
-        let compatible = {
-            let existing = tx.borrow();
-            let existing_is_executing = matches!(existing.state().stage, ActionStage::Executing);
-            if nativelink_util::platform_properties::joined_spot_admission_conflicts_with_executing(
-                &existing.action_info().platform_properties,
-                existing_is_executing,
-                &action_info.platform_properties,
-            ) {
-                false
-            } else {
-                let next = nativelink_util::platform_properties::restrict_joined_spot_admission(
-                    &existing.action_info().platform_properties,
-                    &action_info.platform_properties,
-                );
-                restricted = next != existing.action_info().platform_properties;
-                true
-            }
-        };
-        if !compatible {
+        let outcome = tx.borrow().spot_join_reconciliation(action_info);
+        if outcome == SpotJoinReconciliation::Incompatible {
             return Ok(SubscribeResult::IncompatibleSpot);
         }
 
@@ -906,8 +884,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         // operation timing out due to async behavior.
         tx.send_if_modified(|awaited_action| {
             awaited_action.update_client_keep_alive((self.now_fn)().now());
-            let _ = awaited_action.reconcile_spot_join(action_info);
-            restricted
+            awaited_action.reconcile_spot_join(action_info) == SpotJoinReconciliation::Restricted
         });
         let subscription = tx.subscribe();
 

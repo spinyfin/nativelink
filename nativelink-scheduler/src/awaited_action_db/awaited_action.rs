@@ -22,17 +22,27 @@ use nativelink_metric::{
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, OperationId, WorkerId,
 };
-use nativelink_util::platform_properties::{
-    joined_spot_admission_conflicts_with_executing, restrict_joined_spot_admission,
-};
 use nativelink_util::origin_event::{
     BAZEL_METADATA_KEY, OriginMetadata, request_metadata_from_baggage,
+};
+use nativelink_util::platform_properties::{
+    joined_spot_admission_conflicts_with_executing, restrict_joined_spot_admission,
 };
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use serde::{Deserialize, Serialize};
 use static_assertions::{assert_eq_size, const_assert, const_assert_eq};
+
+/// Result of reconciling a subscriber onto an in-flight operation's Spot
+/// admission properties. Memory and Redis awaited-action DBs share this
+/// entry point so join compatibility and `send_if_modified` agree.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum SpotJoinReconciliation {
+    Incompatible,
+    Unchanged,
+    Restricted,
+}
 
 /// The version of the awaited action.
 /// This number will always increment by one each time
@@ -308,27 +318,41 @@ impl AwaitedAction {
     }
 
     /// Conservatively restrict this operation's Spot admission when `joiner`
-    /// subscribes. Returns `false` when the joiner must not share an
+    /// subscribes. Returns `Incompatible` when the joiner must not share an
     /// already-executing Spot-eligible operation.
-    pub(crate) fn reconcile_spot_join(&mut self, joiner: &ActionInfo) -> bool {
+    pub(crate) fn spot_join_reconciliation(&self, joiner: &ActionInfo) -> SpotJoinReconciliation {
         let existing_is_executing = matches!(self.state.stage, ActionStage::Executing);
         if joined_spot_admission_conflicts_with_executing(
             &self.action_info.platform_properties,
             existing_is_executing,
             &joiner.platform_properties,
         ) {
-            return false;
+            return SpotJoinReconciliation::Incompatible;
         }
         let restricted = restrict_joined_spot_admission(
             &self.action_info.platform_properties,
             &joiner.platform_properties,
         );
-        if restricted != self.action_info.platform_properties {
+        if restricted == self.action_info.platform_properties {
+            SpotJoinReconciliation::Unchanged
+        } else {
+            SpotJoinReconciliation::Restricted
+        }
+    }
+
+    /// Apply [`Self::spot_join_reconciliation`] to this operation's action info.
+    pub(crate) fn reconcile_spot_join(&mut self, joiner: &ActionInfo) -> SpotJoinReconciliation {
+        let outcome = self.spot_join_reconciliation(joiner);
+        if outcome == SpotJoinReconciliation::Restricted {
+            let restricted = restrict_joined_spot_admission(
+                &self.action_info.platform_properties,
+                &joiner.platform_properties,
+            );
             let mut info = (*self.action_info).clone();
             info.platform_properties = restricted;
             self.action_info = Arc::new(info);
         }
-        true
+        outcome
     }
 
     /// Force a cacheable action into an uncacheable qualifier so it can be

@@ -580,10 +580,11 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
         if let Some(metadata) = &trusted_metadata {
             debug!("Baggage Bazel request metadata: {metadata:?}");
         }
+        // Rebuild baggage once. `with_baggage` replaces the whole bag, so a
+        // follow-up call that only sets `enduser.id` would drop the trusted
+        // `bazel.metadata` just inserted. Identity is already in `parent_cx`
+        // (extracted from W3C baggage) and is copied by the rewrite.
         cx = context_with_trusted_request_metadata(cx, trusted_metadata.as_ref());
-        if !identity.is_empty() {
-            cx = cx.with_baggage(vec![KeyValue::new(ENDUSER_ID, identity)]);
-        }
 
         let cx = cx.with_value(client_headers);
         // Rate, errors and latency for every gRPC service, taken here because

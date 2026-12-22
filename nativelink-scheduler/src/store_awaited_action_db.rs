@@ -44,7 +44,7 @@ use tracing::{error, warn};
 
 use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    PeerScheduler, SortedAwaitedAction, SortedAwaitedActionState,
+    PeerScheduler, SortedAwaitedAction, SortedAwaitedActionState, SpotJoinReconciliation,
 };
 use crate::worker_registry::{ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLiveness};
 
@@ -1177,14 +1177,8 @@ where
                 .await
                 .err_tip(|| "In RedisAwaitedActionDb::add_action")?
             {
-                Some(mut existing) => {
-                    if existing.reconcile_spot_join(&action_info) {
-                        tracing::debug!(
-                            "Subscribing to existing action {:?} for operation {client_operation_id}",
-                            action_info.digest()
-                        );
-                        existing
-                    } else {
+                Some(mut existing) => match existing.reconcile_spot_join(&action_info) {
+                    SpotJoinReconciliation::Incompatible => {
                         tracing::debug!(
                             "Refusing Spot join for ineligible action {:?} operation {client_operation_id}",
                             action_info.digest()
@@ -1195,7 +1189,14 @@ where
                             (self.now_fn)().now(),
                         )
                     }
-                }
+                    SpotJoinReconciliation::Unchanged | SpotJoinReconciliation::Restricted => {
+                        tracing::debug!(
+                            "Subscribing to existing action {:?} for operation {client_operation_id}",
+                            action_info.digest()
+                        );
+                        existing
+                    }
+                },
                 None => {
                     tracing::debug!(
                         "Creating new action {:?} for operation {client_operation_id}",
