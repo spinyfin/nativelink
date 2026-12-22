@@ -68,6 +68,8 @@ if [[ "$platform" == linux ]]; then
     //nativelink-store:integration_tests/completeness_checking_store_test_test
     //nativelink-service:integration_tests/hub_cpu_default_test_test
     //nativelink-service:integration_tests/hub_store_lookups_test_test
+    //nativelink-store:integration_tests/filesystem_store_startup_test_test
+    //:nativelink_signal_test
   )
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} "${tests[@]}"
   # The release gates worker staging/recovery separately on Linux because
@@ -77,5 +79,6 @@ if [[ "$platform" == linux ]]; then
     --test_arg=download_to_directory --test_arg=variant --test_arg=forget_if_missing
 else
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} \
-    //:nativelink_test //nativelink-util:integration //nativelink-worker:integration
+    //:nativelink_test //:nativelink_signal_test \
+    //nativelink-util:integration //nativelink-worker:integration
 fi

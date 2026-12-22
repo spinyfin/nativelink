@@ -61,10 +61,17 @@ pub fn store_factory<'a>(
 ) -> Pin<FutureMaybeStore<'a>> {
     Box::pin(async move {
         let store: Arc<dyn StoreDriver> = match backend {
-            StoreSpec::CacheMetrics(spec) => CacheMetricsStore::new(
-                spec,
-                store_factory(&spec.backend, store_manager, None).await?,
-            ),
+            StoreSpec::CacheMetrics(spec) => {
+                let backend = store_factory(&spec.backend, store_manager, None).await?;
+                if spec.cache_type == "ac"
+                    && let Some(fs_store) = backend.downcast_ref::<FilesystemStore>(None)
+                {
+                    // An action-cache miss only re-executes the action, so a
+                    // lookup must not wait for the filesystem store's cold scan.
+                    fs_store.set_cold_scan_reads_miss(true);
+                }
+                CacheMetricsStore::new(spec, backend)
+            }
             StoreSpec::Memory(spec) => MemoryStore::new(spec),
             StoreSpec::ExperimentalCloudObjectStore(spec) => match spec {
                 ExperimentalCloudObjectSpec::Aws(aws_config) => {
@@ -128,13 +135,27 @@ pub fn store_factory<'a>(
                 store_factory(&spec.fast, store_manager, None).await?,
                 store_factory(&spec.slow, store_manager, None).await?,
             ),
-            StoreSpec::Filesystem(spec) => <FilesystemStore>::new(spec).await?,
+            StoreSpec::Filesystem(spec) => {
+                let fs_store = <FilesystemStore>::new(spec).await?;
+                let weak_store = Arc::downgrade(&fs_store);
+                store_manager.register_shutdown_hook(Arc::new(move || {
+                    let weak_store = weak_store.clone();
+                    Box::pin(async move {
+                        if let Some(store) = weak_store.upgrade() {
+                            store.persist_index_on_shutdown().await;
+                        }
+                    })
+                }));
+                fs_store
+            }
             StoreSpec::RefStore(spec) => RefStore::new(spec, Arc::downgrade(store_manager)),
-            StoreSpec::SizePartitioning(spec) => SizePartitioningStore::new(
-                spec,
-                store_factory(&spec.lower_store, store_manager, None).await?,
-                store_factory(&spec.upper_store, store_manager, None).await?,
-            ),
+            StoreSpec::SizePartitioning(spec) => {
+                let (lower, upper) = tokio::try_join!(
+                    store_factory(&spec.lower_store, store_manager, None),
+                    store_factory(&spec.upper_store, store_manager, None),
+                )?;
+                SizePartitioningStore::new(spec, lower, upper)
+            }
             StoreSpec::Grpc(spec) => GrpcStore::new(spec)?,
             StoreSpec::Noop(_) => NoopStore::new(),
             StoreSpec::ExperimentalMongo(spec) => ExperimentalMongoStore::new(spec.clone()).await?,

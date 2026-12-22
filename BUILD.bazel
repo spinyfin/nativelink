@@ -70,6 +70,16 @@ rust_test(
     ],
 )
 
+rust_test(
+    name = "nativelink_signal_test",
+    timeout = "short",
+    srcs = ["tests/nativelink_signal_test.rs"],
+    data = [":nativelink"],
+    env = {
+        "NATIVELINK_BIN": "$(rootpath :nativelink)",
+    },
+)
+
 rust_binary(
     name = "redis_store_tester",
     srcs = [
@@ -128,6 +138,7 @@ test_suite(
     name = "unit_tests",
     tests = [
         ":nativelink_test",
+        ":nativelink_signal_test",
         "//nativelink-config:unit_test",
         "//nativelink-error:unit_test",
         "//nativelink-macro:unit_test",

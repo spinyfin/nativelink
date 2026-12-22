@@ -48,14 +48,20 @@ stores: [
 ],
 ```
 
-Create the parent directory and start NativeLink. The store scans
-`content_path` on boot and adopts every file whose name parses as a store key
-and generation (`<hash>-<size>-<generation>` under `d2/`, or
-`<key>-<generation>` under `s2/`); a file whose
-name does not parse is deleted. The scan reads metadata, not content, so it does not check
-that bytes still match their digest. That scan is what makes the cache survive
-restarts, and it is also why boot time grows with the number of cached
-objects.
+Create the parent directory and start NativeLink. A small store is scanned
+before startup completes. For a large store, a valid `content.index` restores
+the lookup table immediately and hydrates entries in the background. Without a
+valid index, directory scanning continues in the background: NativeLink can
+accept requests before every old object is discovered, so temporary cache
+misses are expected until the scan finishes.
+
+The scan adopts files whose names parse as store keys and generations
+(`<hash>-<size>-<generation>` under `d2/`, or `<key>-<generation>` under `s2/`)
+and deletes invalid names. It reads metadata, not content, so it does not
+verify bytes against their digest. Clean shutdown persists a checksummed index
+with directory fingerprints; a crash, changed directories, or an invalid index
+causes a scan on the next start. The index is consumed on startup so an
+unclean exit cannot reuse an old snapshot.
 
 The generation gives each upload its own file. Eviction of an older upload
 can finish after a replacement arrives without moving the replacement's file.
@@ -69,7 +75,7 @@ Earlier NativeLink versions cannot read the new layout; use a separate cache
 directory when rolling back to an earlier version.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="FilesystemSpec" />
-<SourceLink file="nativelink-store/src/filesystem_store.rs" symbol="add_files_to_cache" />
+<SourceLink file="nativelink-store/src/filesystem_store.rs" symbol="plan_store_startup" />
 <SourceLink file="nativelink-store/src/filesystem_store.rs" symbol="emplace_file" />
 
 ## The two paths [#the-two-paths]
@@ -84,8 +90,10 @@ mid-delete, while their contents cannot yet be trusted.
   arise.
 </Callout>
 
-Everything in `temp_path` is deleted on every startup. Nothing you care about
-should ever be written there by hand.
+Startup prunes abandoned upload and deletion files. NativeLink retains its
+`generation.watermark` metadata and uses `content.index` for startup recovery;
+clean shutdown writes the next index. The directory need not be empty while
+idle or after restart. Do not write application data there by hand.
 
 ## The eviction policy you cannot skip [#the-eviction-policy-you-cannot-skip]
 
@@ -169,8 +177,10 @@ whose `max_bytes` leaves headroom on the device.
 
 <li>
 
-**Restart NativeLink** and run the same build again. The second run should be
-a cache hit.
+**Stop NativeLink cleanly**, check for `temp_path/content.index`, then restart
+and run the same build again. With a valid index and retained objects, this
+uses cached results; after a cold start, wait for the background directory scan
+to finish before checking retained cache hits.
 
 </li>
 
@@ -180,10 +190,12 @@ a cache hit.
 
 - Files appear under `content_path/d2/` named `<hash>-<size>-<generation>` while a build
   runs.
-- `temp_path` is empty when no upload is in flight, and empty after a restart.
+- Clean shutdown leaves `content.index` in `temp_path`; `generation.watermark`
+  can remain after restart, while abandoned upload files are pruned.
 - `du -sh` on `content_path` stabilises near `max_bytes` rather than growing
   past it.
-- A build re-run after a restart of NativeLink is a cache hit, not a rebuild.
+- After index recovery or completion of the background scan, retained build
+  outputs are cache hits, subject to eviction.
 
 </VerifyBlock>
 

@@ -44,6 +44,14 @@ pub struct SerializedLRU<K> {
     pub anchor_time: u64,
 }
 
+/// Snapshot of a resident entry in MRU-to-LRU order for clean-shutdown persistence.
+#[derive(Debug, Clone)]
+pub struct PersistedEntrySnapshot<K, T> {
+    pub key: K,
+    pub data: T,
+    pub seconds_since_anchor: i32,
+}
+
 #[derive(Debug)]
 struct EvictionItem<T: LenEntry + Debug> {
     seconds_since_anchor: i32,
@@ -911,6 +919,210 @@ where
             })
             .collect();
         (true, futures.collect::<Vec<_>>().await.into_iter().next())
+    }
+
+    /// Returns all currently resident entries in MRU-to-LRU order together with
+    /// their `seconds_since_anchor` timestamps, without perturbing recency.
+    pub fn snapshot_entries_mru_to_lru(&self) -> Vec<PersistedEntrySnapshot<K, T>>
+    where
+        K: Clone,
+        T: Clone,
+    {
+        let state = self.state.lock();
+        state
+            .lru
+            .iter()
+            .map(|(k, item)| PersistedEntrySnapshot {
+                key: k.clone(),
+                data: item.data.clone(),
+                seconds_since_anchor: item.seconds_since_anchor,
+            })
+            .collect()
+    }
+
+    pub fn contains_key(&self, key: &Q) -> bool {
+        self.state.lock().lru.peek(key).is_some()
+    }
+
+    /// Rebuilds LRU order from stored `seconds_since_anchor` values. Higher
+    /// timestamps become MRU so a cold directory scan can restore recency after
+    /// inserting in readdir order. Live inserts and touches (non-negative
+    /// timestamps) stay ahead of pre-start files (negative atime offsets).
+    ///
+    /// Sorting and the bulk of the work run outside the map lock. Cold entries
+    /// are demoted from newest to oldest in bounded chunks so `get`/`has`/
+    /// `insert` are not blocked for a multi-million-entry sort.
+    pub async fn reorder_by_seconds_since_anchor(&self)
+    where
+        K: 'static,
+    {
+        const YIELD_EVERY: usize = 16_384;
+        let snapshot: Vec<(K, i32)> = {
+            let state = self.state.lock();
+            // Reserve for the whole map up front: after a cold scan nearly
+            // every entry is cold, and growing the vector while holding the
+            // lock would add repeated reallocations to the walk.
+            let mut cold = Vec::with_capacity(state.lru.len());
+            cold.extend(
+                state
+                    .lru
+                    .iter()
+                    .filter(|(_, item)| item.seconds_since_anchor < 0)
+                    .map(|(k, item)| (k.clone(), item.seconds_since_anchor)),
+            );
+            cold
+        };
+        tokio::task::yield_now().await;
+        // The sort is CPU-bound for millions of entries; keep it off the async
+        // worker threads.
+        let Ok(snapshot) = crate::spawn_blocking!("evicting_map_reorder_sort", move || {
+            let mut snapshot = snapshot;
+            snapshot.sort_unstable_by_key(|(_, seconds)| *seconds);
+            snapshot
+        })
+        .await
+        else {
+            return;
+        };
+        tokio::task::yield_now().await;
+        for chunk in snapshot.rchunks(YIELD_EVERY) {
+            {
+                let mut state = self.state.lock();
+                for (key, expected) in chunk.iter().rev() {
+                    let Some(item) = state.lru.peek(key.borrow()) else {
+                        continue;
+                    };
+                    if item.seconds_since_anchor != *expected {
+                        continue;
+                    }
+                    state.lru.demote(key.borrow());
+                    if !state.is_leased(key.borrow()) {
+                        state.evictable_lru.demote(key.borrow());
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs capacity eviction without inserting. Used after a deferred-eviction
+    /// cold scan has rebuilt recency order.
+    pub async fn evict_to_capacity(&self) -> Vec<T> {
+        let (items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            self.evict_items(&mut state)
+        };
+        self.flush_cache_size_metrics();
+        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
+        while futures.next().await.is_some() {}
+        items_to_unref
+            .into_iter()
+            .map(|item| async move {
+                item.unref().await;
+                item
+            })
+            .collect::<FuturesUnordered<_>>()
+            .collect::<Vec<_>>()
+            .await
+    }
+
+    /// Inserts pre-existing entries discovered on disk during startup (or
+    /// hydrated from a persisted shutdown index) without emitting
+    /// `inserted/committed` upload events.
+    ///
+    /// `should_replace(present, candidate)` returns `(replace, unref_if_rejected)`:
+    /// - `(true, _)`: replaces `present` (retiring `present` without emitting a
+    ///   runtime `removed/replaced` mutation event).
+    /// - `(false, true)`: keeps `present` and retires `candidate` via `unref()`.
+    /// - `(false, false)`: keeps `present` and drops `candidate` without calling
+    ///   `unref()` (used when the same generation was already promoted on demand).
+    ///
+    /// When `demote_to_lru` is `true`, newly inserted unleased entries are placed
+    /// at the LRU tail so post-startup MRU writes and reads stay ahead of cold
+    /// pre-restart entries. When `evict` is `false`, capacity eviction is deferred
+    /// so a cold scan can rebuild recency order first.
+    pub async fn insert_discovered_batch<It, F>(
+        &self,
+        entries: It,
+        mut should_replace: F,
+        demote_to_lru: bool,
+        evict: bool,
+    ) -> Vec<T>
+    where
+        It: IntoIterator<Item = (K, T, i32)>,
+        F: FnMut(&T, &T) -> (bool, bool),
+    {
+        let (items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            let mut items_to_unref = Vec::new();
+            let mut removal_futures = Vec::new();
+
+            for (key, data, seconds_since_anchor) in entries {
+                let mut existed = false;
+                if let Some(old_entry) = state.lru.peek(key.borrow()) {
+                    existed = true;
+                    let (replace, unref_rejected) = should_replace(&old_entry.data, &data);
+                    if !replace {
+                        if unref_rejected {
+                            items_to_unref.push(data);
+                        }
+                        continue;
+                    }
+                }
+
+                let new_item_size = data.len();
+                let eviction_item = EvictionItem {
+                    seconds_since_anchor,
+                    data,
+                };
+
+                if existed {
+                    // Suppress runtime `removed/replaced` cache_events during startup discovery.
+                    let saved_events = state.pending_events.take();
+                    let replaced = state.put(&key, eviction_item);
+                    state.pending_events = saved_events;
+                    if let Some((old_item, futures)) = replaced {
+                        removal_futures.extend(futures);
+                        items_to_unref.push(old_item);
+                    }
+                } else {
+                    let replaced = state.put(&key, eviction_item);
+                    debug_assert!(replaced.is_none());
+                    if demote_to_lru {
+                        state.lru.demote(key.borrow());
+                        if !state.is_leased(key.borrow()) {
+                            state.evictable_lru.demote(key.borrow());
+                        }
+                    }
+                }
+
+                state.sum_store_size += new_item_size;
+                state.lifetime_inserted_bytes.add(new_item_size);
+                state.pending_size_delta += saturating_i64(new_item_size);
+                state.pending_entries_delta += 1;
+            }
+
+            if evict {
+                let (evicted, futures) = self.evict_items(&mut state);
+                items_to_unref.extend(evicted);
+                removal_futures.extend(futures);
+            }
+            (items_to_unref, removal_futures)
+        };
+
+        self.flush_cache_size_metrics();
+        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
+        while futures.next().await.is_some() {}
+
+        items_to_unref
+            .into_iter()
+            .map(|item| async move {
+                item.unref().await;
+                item
+            })
+            .collect::<FuturesUnordered<_>>()
+            .collect::<Vec<_>>()
+            .await
     }
 
     /// Same as `insert()`, but optimized for multiple inserts.
