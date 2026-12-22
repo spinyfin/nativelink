@@ -987,6 +987,25 @@ impl ColdScanTracker {
         }
     }
 
+    /// A live upload published `generation`. If a concurrent `remove()` raised
+    /// the tombstone above that, lower it so a later scan chunk cannot retire
+    /// the file `emplace_file` just accepted.
+    fn accept_generation(&self, key: &StoreKey<'_>, generation: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.superseded.lock();
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        let owned = key.borrow().into_owned();
+        if let Some(tombstone) = map.get_mut(&owned)
+            && *tombstone > generation
+        {
+            *tombstone = generation;
+        }
+    }
+
     fn superseded_generation(&self, key: &StoreKey<'static>) -> Option<u64> {
         if !self.active.load(Ordering::Acquire) {
             return None;
@@ -1061,7 +1080,11 @@ impl TestBarrier {
 pub struct FilesystemStoreTestHooks {
     cold_scan_before_readdir: Arc<TestBarrier>,
     cold_scan_before_insert: Arc<TestBarrier>,
+    cold_scan_after_insert: Arc<TestBarrier>,
     emplace_after_rename: Arc<TestBarrier>,
+    observe_cold_scan: Arc<AtomicBool>,
+    cold_scan_observed: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
+    cold_scan_skipped_live: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
     hydration_after_prepare: Arc<TestBarrier>,
     persist_after_snapshot: Arc<TestBarrier>,
     persist_before_live: Arc<TestBarrier>,
@@ -1079,7 +1102,11 @@ impl Default for FilesystemStoreTestHooks {
         Self {
             cold_scan_before_readdir: Arc::new(TestBarrier::new()),
             cold_scan_before_insert: Arc::new(TestBarrier::new()),
+            cold_scan_after_insert: Arc::new(TestBarrier::new()),
             emplace_after_rename: Arc::new(TestBarrier::new()),
+            observe_cold_scan: Arc::new(AtomicBool::new(false)),
+            cold_scan_observed: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cold_scan_skipped_live: Arc::new(parking_lot::Mutex::new(Vec::new())),
             hydration_after_prepare: Arc::new(TestBarrier::new()),
             persist_after_snapshot: Arc::new(TestBarrier::new()),
             persist_before_live: Arc::new(TestBarrier::new()),
@@ -1211,6 +1238,54 @@ impl FilesystemStoreTestHooks {
 
     pub async fn wait_until_cold_scan_before_insert_paused(&self) {
         self.cold_scan_before_insert.wait_until_waiting().await;
+    }
+
+    pub fn hold_cold_scan_after_insert(&self) {
+        self.cold_scan_after_insert.hold();
+    }
+
+    pub fn release_cold_scan_after_insert(&self) {
+        self.cold_scan_after_insert.release();
+    }
+
+    pub async fn wait_until_cold_scan_after_insert_paused(&self) {
+        self.cold_scan_after_insert.wait_until_waiting().await;
+    }
+
+    pub fn capture_cold_scan_observations(&self) {
+        self.observe_cold_scan.store(true, Ordering::Release);
+    }
+
+    pub fn cold_scan_observed(&self, key: &StoreKey<'_>, generation: u64) -> bool {
+        self.cold_scan_observed
+            .lock()
+            .iter()
+            .any(|(observed_key, observed_gen)| observed_key == key && *observed_gen == generation)
+    }
+
+    pub fn cold_scan_skipped_live(&self, key: &StoreKey<'_>, generation: u64) -> bool {
+        self.cold_scan_skipped_live
+            .lock()
+            .iter()
+            .any(|(observed_key, observed_gen)| observed_key == key && *observed_gen == generation)
+    }
+
+    fn note_cold_scan_observed(&self, key: &StoreKey<'static>, generation: u64) {
+        if !self.observe_cold_scan.load(Ordering::Acquire) {
+            return;
+        }
+        self.cold_scan_observed
+            .lock()
+            .push((key.clone(), generation));
+    }
+
+    fn note_cold_scan_skipped_live(&self, key: &StoreKey<'static>, generation: u64) {
+        if !self.observe_cold_scan.load(Ordering::Acquire) {
+            return;
+        }
+        self.cold_scan_skipped_live
+            .lock()
+            .push((key.clone(), generation));
     }
 
     pub fn set_hydration_insert_chunk(&self, chunk: u64) {
@@ -2203,6 +2278,21 @@ async fn cold_scan_inner<Fe: FileEntry>(
             let mut ready_batch = Vec::with_capacity(parsed.len());
             let mut superseded_to_retire: Vec<Arc<Fe>> = Vec::new();
             for p in parsed {
+                store
+                    .test_hooks
+                    .note_cold_scan_observed(&p.key, p.generation.inner());
+                // A live upload already owns this on-disk generation. Do not
+                // insert a second Arc: `emplace_file`'s `insert_if` is the sole
+                // publisher of `(key, G)`, and `drop_scanned_if_superseded`
+                // must not later `ptr_eq` the scan's copy after `_live_emplace`
+                // drops. Dropping this parsed entry does not unref the file
+                // (`EncodedFilePath` only deletes `Temp` paths).
+                if store.is_live_emplaced(&p.key, p.generation.inner()) {
+                    store
+                        .test_hooks
+                        .note_cold_scan_skipped_live(&p.key, p.generation.inner());
+                    continue;
+                }
                 let secs =
                     seconds_since_anchor_from_atime(&p.file_name, p.atime, &store.anchor_time);
                 let (borrow_key, entry, entry_secs) = make_discovered_entry::<Fe>(
@@ -2215,9 +2305,8 @@ async fn cold_scan_inner<Fe: FileEntry>(
                     secs,
                     &store.shared_context,
                 );
-                if !store.is_live_emplaced(&p.key, p.generation.inner())
-                    && let Some(superseded_gen) =
-                        store.cold_scan_tracker.superseded_generation(&p.key)
+                if let Some(superseded_gen) =
+                    store.cold_scan_tracker.superseded_generation(&p.key)
                     && p.generation.inner() < superseded_gen
                 {
                     superseded_to_retire.push(entry);
@@ -2258,6 +2347,15 @@ async fn cold_scan_inner<Fe: FileEntry>(
                         false,
                     )
                     .await;
+                store
+                    .test_hooks
+                    .cold_scan_after_insert
+                    .wait_if_held()
+                    .await;
+                if store.shutdown_requested.load(Ordering::Acquire) {
+                    completed_all = false;
+                    break 'dirs;
+                }
                 for (borrow_key, entry, _) in sub {
                     let owned_key: StoreKey<'static> = borrow_key.clone().into();
                     store.drop_scanned_if_superseded(&owned_key, entry).await;
@@ -2891,6 +2989,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.startup_removed
             .lock()
             .remove(&key.borrow().into_owned());
+    }
+
+    fn accept_published_generation(&self, key: &StoreKey<'_>, generation: u64) {
+        self.cold_scan_tracker.accept_generation(key, generation);
     }
 
     fn forget_startup_removed(&self) {
@@ -3950,10 +4052,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     present.generation() < new.generation()
                 })
                 .await;
+            let published_generation = entry.generation().inner();
             if let Some(store) = weak_store.upgrade() {
                 store.note_mutation();
                 if inserted {
                     store.clear_startup_removed(&key);
+                    // Lower a racing remove() tombstone before `_live_emplace`
+                    // drops, so a scan chunk that runs after this upload
+                    // cannot retire the accepted file.
+                    store.accept_published_generation(&key, published_generation);
                 }
             }
             if !inserted {
@@ -3965,6 +4072,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     // The cold scan already indexed this published file.
                     if let Some(store) = weak_store.upgrade() {
                         store.clear_startup_removed(&key);
+                        store.accept_published_generation(&key, published_generation);
                     }
                 } else {
                     // A newer upload completed first. Retire our unindexed content

@@ -86,6 +86,51 @@ const fn digest_for(id: u8, logical_size: u64) -> DigestInfo {
     DigestInfo::new([id; 32], logical_size)
 }
 
+/// Two `s2` files overflow `eager_scan_max_entries = 1` during the V2 probe, so
+/// `d2` is opened but not consumed. The background scan's first readdir is then
+/// a fresh `d2` iterator that is guaranteed to see files published after
+/// `wait_until_cold_scan_paused`.
+async fn seed_with_s2_probe_overflow(
+    spec: &FilesystemSpec,
+    digests: impl IntoIterator<Item = DigestInfo>,
+    payload: Bytes,
+) -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(spec).await?;
+    store
+        .update_oneshot(
+            StoreKey::new_str("s2-overflow-a"),
+            Bytes::from_static(b"aa"),
+        )
+        .await?;
+    store
+        .update_oneshot(
+            StoreKey::new_str("s2-overflow-b"),
+            Bytes::from_static(b"bb"),
+        )
+        .await?;
+    for digest in digests {
+        store.update_oneshot(digest, payload.clone()).await?;
+    }
+    Ok(())
+}
+
+fn highest_on_disk_generation(content_path: &str, digest: DigestInfo) -> u64 {
+    let prefix = format!("{digest}-");
+    std::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.strip_prefix(&prefix)?.parse().ok()
+        })
+        .max()
+        .expect("digest has no on-disk generation file")
+}
+
+fn digest_generation_path(content_path: &str, digest: DigestInfo, generation: u64) -> String {
+    format!("{content_path}/{DIGEST_FOLDER_V2}/{digest}-{generation}")
+}
+
 // magic(8) + block_size(8) + next_generation(8) + fingerprints(5*64) = 344
 const DIGEST_COUNT_OFFSET: usize = 344;
 
@@ -1110,14 +1155,7 @@ async fn cold_scan_keeps_file_published_by_concurrent_reupload_of_removed_key() 
         digest_for(73, 4),
         digest_for(74, 4),
     ];
-    {
-        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-        for digest in keys {
-            store
-                .update_oneshot(digest, Bytes::from_static(b"old!"))
-                .await?;
-        }
-    }
+    seed_with_s2_probe_overflow(&spec, keys, Bytes::from_static(b"old!")).await?;
 
     let hooks = FilesystemStoreTestHooks::default();
     hooks.hold_cold_scan_before_readdir();
@@ -1436,17 +1474,12 @@ async fn cold_scan_does_not_retire_live_upload_when_removed_after_rename() -> Re
         digest_for(83, 4),
         digest_for(84, 4),
     ];
-    {
-        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-        for digest in keys {
-            store
-                .update_oneshot(digest, Bytes::from_static(b"old!"))
-                .await?;
-        }
-    }
+    seed_with_s2_probe_overflow(&spec, keys, Bytes::from_static(b"old!")).await?;
 
     let hooks = FilesystemStoreTestHooks::default();
+    hooks.capture_cold_scan_observations();
     hooks.hold_cold_scan_before_readdir();
+    hooks.hold_cold_scan_after_insert();
     hooks.hold_emplace_after_rename();
     hooks.set_cold_scan_readdir_chunk(16);
     let store =
@@ -1462,25 +1495,56 @@ async fn cold_scan_does_not_retire_live_upload_when_removed_after_rename() -> Re
             .await
     });
     hooks.wait_until_emplace_after_rename_paused().await;
+    let published_generation = highest_on_disk_generation(&spec.content_path, target);
+    let published_path = digest_generation_path(&spec.content_path, target, published_generation);
+    let target_key = StoreKey::from(target);
 
     // A concurrent remove records tombstone G + 1 while generation G is still
     // in live_emplaced. The cold scan must not unref the file on disk.
     assert!(Pin::new(store.as_ref()).remove(target.into()).await?);
     hooks.release_cold_scan();
-    timeout(Duration::from_secs(10), store.wait_for_background_scan())
-        .await
-        .expect("cold scan did not finish");
+    timeout(
+        Duration::from_secs(10),
+        hooks.wait_until_cold_scan_after_insert_paused(),
+    )
+    .await
+    .expect("cold scan did not reach post-insert");
+    assert!(
+        hooks.cold_scan_observed(&target_key, published_generation),
+        "cold scan must observe the published generation while the upload is paused"
+    );
+    assert!(
+        hooks.cold_scan_skipped_live(&target_key, published_generation),
+        "cold scan must skip the live-emplaced generation rather than insert a second Arc"
+    );
+    assert!(
+        !upload_task.is_finished(),
+        "upload must still be paused after the scan inserted its batch"
+    );
 
     hooks.release_emplace_after_rename();
     timeout(Duration::from_secs(10), upload_task)
         .await
         .expect("upload hung")
         .expect("upload task panicked")?;
+    assert!(
+        Path::new(&published_path).exists(),
+        "completing the live upload must not lose the published file before drop_scanned"
+    );
 
+    hooks.release_cold_scan_after_insert();
+    timeout(Duration::from_secs(10), store.wait_for_background_scan())
+        .await
+        .expect("cold scan did not finish");
+
+    assert!(
+        Path::new(&published_path).exists(),
+        "drop_scanned_if_superseded must not unref the file emplace_file returned Ok for"
+    );
     assert_eq!(
         store.get_part_unchunked(target, 0, None).await?,
         Bytes::from_static(b"new!"),
-        "cold scan pre-insert filter must not unref a live emplaced file"
+        "cold scan must not unref a live emplaced file"
     );
     Ok(())
 }
