@@ -15,26 +15,25 @@
 use core::cmp;
 use core::fmt::{Debug, Display, Formatter};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-#[cfg(unix)]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 #[cfg(unix)]
 use async_lock::Mutex;
 use async_lock::RwLock;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::future::join_all;
+use futures::stream::StreamExt;
 use futures::{Future, TryFutureExt};
 use nativelink_config::stores::FilesystemSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
-use nativelink_util::background_spawn;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
@@ -43,20 +42,25 @@ use nativelink_util::evicting_map::{EvictingMap, EvictionSnapshot, LenEntry};
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
-use nativelink_util::spawn_blocking;
-#[cfg(unix)]
 use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
+use nativelink_util::{background_spawn, spawn_blocking};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Take};
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
-use tokio_stream::wrappers::ReadDirStream;
+use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, watch};
+use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
+use crate::filesystem_store_index::{
+    EntryToPersist, GENERATION_WATERMARK_STEP, HydrationSlot, LoadedPersistedIndex,
+    PERSISTED_INDEX_FILE, PersistedSnapshot, compute_background_generation_floor,
+    digest_key_from_record, system_time_to_unix_secs, try_load_persisted_index_sync,
+    unix_secs_to_system_time, version_from_u8, write_generation_watermark_sync,
+    write_persisted_index_sync,
+};
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -70,7 +74,7 @@ pub const STR_FOLDER_V2: &str = "s2";
 pub const DIGEST_FOLDER_V2: &str = "d2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Version {
+pub(crate) enum Version {
     Flat,
     V1,
     V2,
@@ -87,6 +91,70 @@ enum Version {
 const EXECUTABLE_DIR_SUFFIX: &str = ".exec";
 
 const MAX_CONCURRENT_VARIANT_LOOKUPS: usize = 32;
+
+/// Rejects new `content_path` publishes once shutdown persistence starts, and
+/// waits for in-flight publishes to finish. `unref()` never takes this gate:
+/// tokio's write-preferring `RwLock` deadlocked when `emplace_file` held a
+/// read guard across `insert_if` and the nested eviction `unref()` tried to
+/// take the same lock after a shutdown writer had queued.
+#[derive(Debug)]
+struct ContentMutationGate {
+    frozen: AtomicBool,
+    in_flight: AtomicUsize,
+    drain: Notify,
+}
+
+struct MutationPermit<'a> {
+    gate: &'a ContentMutationGate,
+}
+
+impl ContentMutationGate {
+    fn new() -> Self {
+        Self {
+            frozen: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drain: Notify::new(),
+        }
+    }
+
+    fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
+    }
+
+    fn try_begin(&self) -> Option<MutationPermit<'_>> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.frozen.load(Ordering::SeqCst) {
+            self.release_one();
+            return None;
+        }
+        Some(MutationPermit { gate: self })
+    }
+
+    fn release_one(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drain.notify_waiters();
+        }
+    }
+
+    async fn freeze_and_drain(&self) {
+        self.frozen.store(true, Ordering::SeqCst);
+        loop {
+            let notified = self.drain.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for MutationPermit<'_> {
+    fn drop(&mut self) {
+        self.gate.release_one();
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum FileType {
@@ -106,6 +174,8 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
+    /// Freezes `content_path` publishes while writing the clean-shutdown index.
+    content_mutation_gate: ContentMutationGate,
 }
 
 #[derive(Eq, PartialEq, Debug)]
@@ -509,7 +579,7 @@ struct FlushCoalescer {
     current_round: parking_lot::Mutex<Arc<FlushRound>>,
     /// Wakes the flusher task. Writers notify after subscribing to their
     /// round, so a wakeup can never be observed before its waiter.
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<Notify>,
     /// Dedicated file the `F_FULLFSYNC` is issued on. A SIBLING of the
     /// store's content path (like the `.exec` variant directory), so
     /// neither the startup scan nor `move_old_cache`'s legacy root sweep
@@ -524,13 +594,13 @@ struct FlushCoalescer {
 #[derive(Debug)]
 struct FlushRound {
     /// Broadcasts the flush outcome to every writer in the round.
-    result_tx: tokio::sync::watch::Sender<Option<Result<(), Error>>>,
+    result_tx: watch::Sender<Option<Result<(), Error>>>,
 }
 
 #[cfg(target_os = "macos")]
 impl FlushRound {
     fn new() -> Arc<Self> {
-        let (result_tx, _) = tokio::sync::watch::channel(None);
+        let (result_tx, _) = watch::channel(None);
         Arc::new(Self { result_tx })
     }
 }
@@ -599,7 +669,7 @@ impl FlushCoalescer {
 
         let coalescer = Arc::new(Self {
             current_round: parking_lot::Mutex::new(FlushRound::new()),
-            wake: Arc::new(tokio::sync::Notify::new()),
+            wake: Arc::new(Notify::new()),
             sentinel: Arc::new(sentinel),
             full_flush_count: Arc::new(AtomicU64::new(0)),
         });
@@ -653,7 +723,7 @@ impl FlushCoalescer {
         // cost of one device flush) for fewer device flushes. A solo
         // writer on an idle store skips it and pays only its own flush.
         if round.result_tx.receiver_count() > 1 {
-            tokio::time::sleep(Duration::from_millis(3)).await;
+            sleep(Duration::from_millis(3)).await;
         }
         // Close the round: writers arriving from here on cannot assume
         // this flush covers them, so they must get a fresh round.
@@ -760,14 +830,20 @@ impl LenEntry for FileEntryImpl {
     // target file location to the new temp file. `unref()` should only ever be called once.
     #[inline]
     async fn unref(&self) {
+        {
+            let encoded_file_path = self.encoded_file_path.read().await;
+            if encoded_file_path.path_type == PathType::Temp {
+                // We are already a temp file that is now marked for deletion on drop.
+                // This is very rare, but most likely the rename into the content path failed.
+                warn!(
+                    key = ?encoded_file_path.key,
+                    "File is already a temp file",
+                );
+                return;
+            }
+        }
         let mut encoded_file_path = self.encoded_file_path.write().await;
         if encoded_file_path.path_type == PathType::Temp {
-            // We are already a temp file that is now marked for deletion on drop.
-            // This is very rare, but most likely the rename into the content path failed.
-            warn!(
-                key = ?encoded_file_path.key,
-                "File is already a temp file",
-            );
             return;
         }
         let from_path = encoded_file_path.get_file_path();
@@ -863,323 +939,1271 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
-/// The number of files to read the metadata for at the same time when running
-/// `add_files_to_cache`.
-const SIMULTANEOUS_METADATA_READS: usize = 200;
+/// Stores with at most this many resident files finish startup scanning
+/// synchronously before returning; larger stores become ready immediately via
+/// persisted-index hydration or a background directory scan.
+pub const DEFAULT_EAGER_SCAN_MAX_ENTRIES: usize = 4_096;
+const COLD_SCAN_READDIR_CHUNK: usize = 16_384;
+const COLD_SCAN_STAT_WORKERS: usize = 4;
+const DISCOVERED_INSERT_BATCH: usize = 1_024;
+const COLD_SCAN_MAX_ATTEMPTS: u32 = 5;
+const COLD_SCAN_RETRY_BASE: Duration = Duration::from_millis(50);
 
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
 
-async fn add_files_to_cache<Fe: FileEntry>(
+#[derive(Debug)]
+struct ColdScanTracker {
+    active: AtomicBool,
+    completed: AtomicBool,
+    /// Tracks keys written (`generation`) or deleted (the next generation at
+    /// removal time) while a cold background directory scan is still running so
+    /// older pre-restart files on disk can never resurrect a deleted or replaced key.
+    superseded: parking_lot::Mutex<Option<HashMap<StoreKey<'static>, u64>>>,
+    /// Wakes waiters after each inserted readdir chunk and when the scan finishes
+    /// so lookups share the scan instead of walking the directory themselves.
+    progress: Notify,
+}
+
+impl ColdScanTracker {
+    fn new(is_active: bool) -> Self {
+        Self {
+            active: AtomicBool::new(is_active),
+            completed: AtomicBool::new(!is_active),
+            superseded: parking_lot::Mutex::new(is_active.then(HashMap::new)),
+            progress: Notify::new(),
+        }
+    }
+
+    #[inline]
+    fn record_superseded(&self, key: &StoreKey<'_>, generation: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.superseded.lock();
+        if let Some(map) = guard.as_mut() {
+            let entry = map.entry(key.borrow().into_owned()).or_insert(0);
+            *entry = cmp::max(*entry, generation);
+        }
+    }
+
+    fn superseded_generation(&self, key: &StoreKey<'static>) -> Option<u64> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.superseded
+            .lock()
+            .as_ref()
+            .and_then(|map| map.get(key).copied())
+    }
+
+    fn finish(&self, completed_all: bool) {
+        *self.superseded.lock() = None;
+        if completed_all {
+            self.completed.store(true, Ordering::Release);
+        }
+        self.active.store(false, Ordering::Release);
+        self.progress.notify_waiters();
+    }
+
+    fn notify_progress(&self) {
+        self.progress.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+struct TestBarrier {
+    hold: watch::Sender<bool>,
+    waiting: watch::Sender<bool>,
+}
+
+impl TestBarrier {
+    fn new() -> Self {
+        let (hold, _) = watch::channel(false);
+        let (waiting, _) = watch::channel(false);
+        Self { hold, waiting }
+    }
+
+    fn hold(&self) {
+        self.hold.send_replace(true);
+    }
+
+    fn release(&self) {
+        self.hold.send_replace(false);
+    }
+
+    async fn pulse(&self) {
+        self.hold.send_replace(false);
+        let mut rx = self.waiting.subscribe();
+        drop(rx.wait_for(|waiting| !*waiting).await);
+        self.hold.send_replace(true);
+    }
+
+    async fn wait_if_held(&self) {
+        let mut rx = self.hold.subscribe();
+        if !*rx.borrow() {
+            return;
+        }
+        self.waiting.send_replace(true);
+        drop(rx.wait_for(|held| !*held).await);
+        self.waiting.send_replace(false);
+    }
+
+    async fn wait_until_waiting(&self) {
+        let mut rx = self.waiting.subscribe();
+        drop(rx.wait_for(|waiting| *waiting).await);
+    }
+}
+
+/// Test-only barriers and knobs for deterministic startup interleavings.
+/// Production construction uses [`FilesystemStoreTestHooks::default`].
+#[derive(Clone, Debug)]
+pub struct FilesystemStoreTestHooks {
+    cold_scan_before_readdir: Arc<TestBarrier>,
+    cold_scan_before_insert: Arc<TestBarrier>,
+    emplace_after_rename: Arc<TestBarrier>,
+    hydration_after_prepare: Arc<TestBarrier>,
+    persist_after_freeze: Arc<TestBarrier>,
+    readdir_chunk: Arc<AtomicU64>,
+    hydration_insert_chunk: Arc<AtomicU64>,
+    fail_cold_scan_readdir: Arc<AtomicU64>,
+}
+
+impl Default for FilesystemStoreTestHooks {
+    fn default() -> Self {
+        Self {
+            cold_scan_before_readdir: Arc::new(TestBarrier::new()),
+            cold_scan_before_insert: Arc::new(TestBarrier::new()),
+            emplace_after_rename: Arc::new(TestBarrier::new()),
+            hydration_after_prepare: Arc::new(TestBarrier::new()),
+            persist_after_freeze: Arc::new(TestBarrier::new()),
+            readdir_chunk: Arc::new(AtomicU64::new(0)),
+            hydration_insert_chunk: Arc::new(AtomicU64::new(0)),
+            fail_cold_scan_readdir: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl FilesystemStoreTestHooks {
+    pub fn hold_cold_scan_before_readdir(&self) {
+        self.cold_scan_before_readdir.hold();
+    }
+
+    pub fn release_cold_scan(&self) {
+        self.cold_scan_before_readdir.release();
+    }
+
+    pub async fn wait_until_cold_scan_paused(&self) {
+        self.cold_scan_before_readdir.wait_until_waiting().await;
+    }
+
+    pub fn hold_emplace_after_rename(&self) {
+        self.emplace_after_rename.hold();
+    }
+
+    pub fn release_emplace_after_rename(&self) {
+        self.emplace_after_rename.release();
+    }
+
+    pub async fn wait_until_emplace_after_rename_paused(&self) {
+        self.emplace_after_rename.wait_until_waiting().await;
+    }
+
+    pub fn hold_hydration_after_prepare(&self) {
+        self.hydration_after_prepare.hold();
+    }
+
+    pub fn release_hydration_after_prepare(&self) {
+        self.hydration_after_prepare.release();
+    }
+
+    pub async fn pulse_hydration_after_prepare(&self) {
+        self.hydration_after_prepare.pulse().await;
+    }
+
+    pub async fn wait_until_hydration_after_prepare_paused(&self) {
+        self.hydration_after_prepare.wait_until_waiting().await;
+    }
+
+    pub fn hold_persist_after_freeze(&self) {
+        self.persist_after_freeze.hold();
+    }
+
+    pub fn release_persist_after_freeze(&self) {
+        self.persist_after_freeze.release();
+    }
+
+    pub async fn wait_until_persist_after_freeze_paused(&self) {
+        self.persist_after_freeze.wait_until_waiting().await;
+    }
+
+    pub fn set_cold_scan_readdir_chunk(&self, chunk: u64) {
+        self.readdir_chunk.store(chunk, Ordering::Release);
+    }
+
+    pub fn hold_cold_scan_before_insert(&self) {
+        self.cold_scan_before_insert.hold();
+    }
+
+    pub fn release_cold_scan_before_insert(&self) {
+        self.cold_scan_before_insert.release();
+    }
+
+    pub async fn wait_until_cold_scan_before_insert_paused(&self) {
+        self.cold_scan_before_insert.wait_until_waiting().await;
+    }
+
+    pub fn set_hydration_insert_chunk(&self, chunk: u64) {
+        self.hydration_insert_chunk.store(chunk, Ordering::Release);
+    }
+
+    pub fn fail_next_cold_scan_readdirs(&self, count: u64) {
+        self.fail_cold_scan_readdir.store(count, Ordering::Release);
+    }
+
+    fn cold_scan_readdir_chunk(&self) -> usize {
+        let n = self.readdir_chunk.load(Ordering::Acquire);
+        if n == 0 {
+            COLD_SCAN_READDIR_CHUNK
+        } else {
+            usize::try_from(n).unwrap_or(COLD_SCAN_READDIR_CHUNK)
+        }
+    }
+
+    fn hydration_insert_chunk(&self) -> usize {
+        let n = self.hydration_insert_chunk.load(Ordering::Acquire);
+        if n == 0 {
+            DISCOVERED_INSERT_BATCH
+        } else {
+            usize::try_from(n).unwrap_or(DISCOVERED_INSERT_BATCH)
+        }
+    }
+
+    fn consume_cold_scan_readdir_failure(&self) -> bool {
+        let mut remaining = self.fail_cold_scan_readdir.load(Ordering::Acquire);
+        while remaining > 0 {
+            match self.fail_cold_scan_readdir.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+struct ParsedDiskFile {
+    file_name: String,
+    key: StoreKey<'static>,
+    generation: Generation,
+    version: Version,
+    data_size: u64,
+    atime: SystemTime,
+    mtime: Option<SystemTime>,
+}
+
+struct OpenScanDir {
+    read_dir: std::fs::ReadDir,
+    path_root: String,
+    file_type: FileType,
+    version: Version,
+}
+
+enum StartupPlan {
+    Complete {
+        next_generation: Generation,
+    },
+    BackgroundHydrate {
+        next_generation: Generation,
+        snapshot: Arc<PersistedSnapshot>,
+    },
+    BackgroundColdScan {
+        next_generation: Generation,
+        watermark_ceiling: u64,
+        open_dirs: Vec<OpenScanDir>,
+        initial_entries: usize,
+    },
+}
+
+fn compare_discovered_generations<Fe: FileEntry>(
+    present: &Arc<Fe>,
+    candidate: &Arc<Fe>,
+) -> (bool, bool) {
+    match present.generation().cmp(&candidate.generation()) {
+        cmp::Ordering::Less => (true, false),
+        cmp::Ordering::Greater => (false, true),
+        cmp::Ordering::Equal => (false, false),
+    }
+}
+
+fn seconds_since_anchor_from_atime(
+    file_name: &str,
+    atime: SystemTime,
+    anchor_time: &SystemTime,
+) -> i32 {
+    let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
+        d
+    } else {
+        warn!(
+            %file_name,
+            atime = %humantime::format_rfc3339(atime),
+            anchor_time = %humantime::format_rfc3339(*anchor_time),
+            "File access time newer than FilesystemStore start time",
+        );
+        Duration::ZERO
+    };
+    -i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn make_discovered_entry<Fe: FileEntry>(
+    key: StoreKey<'static>,
+    generation: Generation,
+    version: Version,
+    data_size: u64,
+    block_size: u64,
+    mtime: Option<SystemTime>,
+    seconds_since_anchor: i32,
+    shared_context: &Arc<SharedContext>,
+) -> (StoreKeyBorrow, Arc<Fe>, i32) {
+    let mut entry = Fe::create(
+        data_size,
+        block_size,
+        generation,
+        RwLock::new(EncodedFilePath {
+            shared_context: shared_context.clone(),
+            path_type: PathType::Content,
+            key: key.clone(),
+            generation,
+            version,
+        }),
+    );
+    entry.set_inserted_at(mtime);
+    (key.into(), Arc::new(entry), seconds_since_anchor)
+}
+
+fn is_known_subdir_name(name: &str) -> bool {
+    matches!(
+        name,
+        STR_FOLDER_V2 | DIGEST_FOLDER_V2 | STR_FOLDER_V1 | DIGEST_FOLDER_V1
+    )
+}
+
+fn dirent_ino(entry: &std::fs::DirEntry) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirEntryExt;
+        entry.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = entry;
+        0
+    }
+}
+
+fn read_dir_chunk_sync(
+    read_dir: &mut std::fs::ReadDir,
+    limit: usize,
+) -> Result<Vec<(String, u64)>, std::io::Error> {
+    let mut out = Vec::with_capacity(limit.min(4_096));
+    while out.len() < limit {
+        let Some(next) = read_dir.next() else {
+            break;
+        };
+        let entry = next?;
+        let Ok(file_name) = entry.file_name().into_string() else {
+            warn!(
+                file_name = ?entry.file_name(),
+                "Skipping non-UTF8 filename in filesystem store"
+            );
+            continue;
+        };
+        if is_known_subdir_name(&file_name) && entry.file_type().map_or(true, |ft| ft.is_dir()) {
+            continue;
+        }
+        out.push((file_name, dirent_ino(&entry)));
+    }
+    Ok(out)
+}
+
+async fn stat_and_parse_entries(
+    path_root: String,
+    file_type: FileType,
+    version: Version,
+    mut raw_entries: Vec<(String, u64)>,
+    allow_unlink_invalid: bool,
+) -> Result<(Vec<ParsedDiskFile>, u64), Error> {
+    if raw_entries.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    // Sort by inode number so `symlink_metadata` visits adjacent ext4 inode-table blocks.
+    raw_entries.sort_unstable_by_key(|(_, ino)| *ino);
+
+    let worker_count = if raw_entries.len() >= 1_024 {
+        COLD_SCAN_STAT_WORKERS
+    } else {
+        1
+    };
+    let chunk_size = raw_entries.len().div_ceil(worker_count);
+    let mut chunks = Vec::with_capacity(worker_count);
+    let mut iter = raw_entries.into_iter();
+    for _ in 0..worker_count {
+        let chunk: Vec<(String, u64)> = iter.by_ref().take(chunk_size).collect();
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+    }
+
+    let mut tasks = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let root = path_root.clone();
+        tasks.push(spawn_blocking!(
+            "filesystem_store_stat_chunk",
+            move || -> Result<(Vec<ParsedDiskFile>, u64), Error> {
+                let mut parsed = Vec::with_capacity(chunk.len());
+                let mut max_gen = 0_u64;
+                for (file_name, _) in chunk {
+                    let full_path = format!("{root}/{file_name}");
+                    let metadata = match std::fs::symlink_metadata(&full_path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(Error::from(err)
+                                .append("Failed to get metadata in filesystem store"));
+                        }
+                    };
+                    let is_file = metadata.is_file() || !is_known_subdir_name(&file_name);
+                    if !is_file {
+                        continue;
+                    }
+                    let parsed_key = match version {
+                        Version::Flat | Version::V1 => key_from_file_v1(&file_name, file_type)
+                            .map(|k| (k.into_owned(), Generation::new(0))),
+                        Version::V2 => key_and_generation_from_file_v2(&file_name, file_type)
+                            .map(|(k, g)| (k.into_owned(), g)),
+                    };
+                    match parsed_key {
+                        Ok((key, generation)) => {
+                            max_gen = cmp::max(max_gen, generation.inner());
+                            let atime = metadata
+                                .accessed()
+                                .or_else(|_| metadata.modified())
+                                .unwrap_or(SystemTime::UNIX_EPOCH);
+                            let mtime = metadata.modified().ok();
+                            parsed.push(ParsedDiskFile {
+                                file_name,
+                                key,
+                                generation,
+                                version,
+                                data_size: metadata.len(),
+                                atime,
+                                mtime,
+                            });
+                        }
+                        Err(err) => {
+                            warn!(?file_name, ?err, "Failed to add file to eviction cache");
+                            if allow_unlink_invalid {
+                                drop(std::fs::remove_file(&full_path));
+                            }
+                        }
+                    }
+                }
+                Ok((parsed, max_gen))
+            }
+        ));
+    }
+
+    let results = join_all(tasks).await;
+    let mut all_parsed = Vec::new();
+    let mut max_gen = 0_u64;
+    for joined in results {
+        let (part, part_max) = joined.err_tip(|| "Failed joining filesystem metadata worker")??;
+        max_gen = cmp::max(max_gen, part_max);
+        all_parsed.extend(part);
+    }
+    Ok((all_parsed, max_gen))
+}
+
+async fn migrate_legacy_caches(
+    content_path: &str,
+    rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
+) -> Result<(), Error> {
+    let root = content_path.to_string();
+    spawn_blocking!(
+        "filesystem_store_migrate_legacy",
+        move || -> Result<(), Error> {
+            let migrate_file = |from_file: &OsStr, to_file: &OsStr| {
+                if let Err(err) = rename_fn(from_file, to_file) {
+                    warn!(?from_file, ?to_file, ?err, "Failed to migrate file");
+                } else {
+                    debug!(?from_file, ?to_file, "Migrated file");
+                }
+            };
+
+            // 1. Flat top-level files -> d2/<name>-0
+            match std::fs::read_dir(&root) {
+                Ok(entries) => {
+                    let to_path = format!("{root}/{DIGEST_FOLDER_V2}");
+                    for entry in entries {
+                        let entry = entry?;
+                        let Ok(file_name) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        if is_known_subdir_name(&file_name)
+                            && entry.file_type().map_or(true, |ft| ft.is_dir())
+                        {
+                            continue;
+                        }
+                        let meta = match entry.metadata() {
+                            Ok(meta) => meta,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(Error::from(err)),
+                        };
+                        if meta.is_file() || !is_known_subdir_name(&file_name) {
+                            migrate_file(
+                                &OsString::from(format!("{root}/{file_name}")),
+                                &OsString::from(format!("{to_path}/{file_name}-0")),
+                            );
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(Error::from(err).append(
+                        "Failed opening content directory for iterating in filesystem store",
+                    ));
+                }
+            }
+
+            // 2. V1 folders (d, s) -> V2 folders (d2, s2)
+            for (legacy_folder, folder) in [
+                (DIGEST_FOLDER_V1, DIGEST_FOLDER_V2),
+                (STR_FOLDER_V1, STR_FOLDER_V2),
+            ] {
+                let from_path = format!("{root}/{legacy_folder}");
+                let to_path = format!("{root}/{folder}");
+                match std::fs::read_dir(&from_path) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry?;
+                            let Ok(file_name) = entry.file_name().into_string() else {
+                                continue;
+                            };
+                            let meta = match entry.metadata() {
+                                Ok(meta) => meta,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(err) => return Err(Error::from(err)),
+                            };
+                            if meta.is_file() || !is_known_subdir_name(&file_name) {
+                                migrate_file(
+                                    &OsString::from(format!("{from_path}/{file_name}")),
+                                    &OsString::from(format!("{to_path}/{file_name}-0")),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Error::from(err).append(
+                            "Failed opening legacy content directory in filesystem store",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+    )
+    .await
+    .err_tip(|| "Failed joining legacy cache migration task")?
+}
+
+async fn prune_temp_path(temp_path: &str) -> Result<(), Error> {
+    let root = temp_path.to_string();
+    spawn_blocking!("filesystem_store_prune_temp", move || -> Result<(), Error> {
+        for folder in [
+            STR_FOLDER_V2,
+            DIGEST_FOLDER_V2,
+            STR_FOLDER_V1,
+            DIGEST_FOLDER_V1,
+        ] {
+            let dir = format!("{root}/{folder}");
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::from(err).append(
+                        "Failed opening temp directory to prune partial downloads in filesystem store",
+                    ));
+                }
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!(?path, ?err, "Failed to delete file");
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .err_tip(|| "Failed joining temp directory prune task")?
+}
+
+fn slot_to_discovered_entry<Fe: FileEntry>(
+    snapshot: &PersistedSnapshot,
+    slot: HydrationSlot,
+    block_size: u64,
+    shared_context: &Arc<SharedContext>,
+) -> (StoreKeyBorrow, Arc<Fe>, i32) {
+    match slot {
+        HydrationSlot::Digest(idx) => {
+            let rec = &snapshot.digest_records[idx];
+            let key = digest_key_from_record(rec);
+            let version = version_from_u8(rec.version).unwrap_or(Version::V2);
+            let secs = snapshot.seconds_since_anchor(rec.last_access_unix_s);
+            let mtime = unix_secs_to_system_time(rec.inserted_at_unix_s);
+            make_discovered_entry(
+                key,
+                Generation::new(rec.generation),
+                version,
+                rec.data_size,
+                block_size,
+                mtime,
+                secs,
+                shared_context,
+            )
+        }
+        HydrationSlot::String(idx) => {
+            let rec = &snapshot.string_records[idx];
+            let key = StoreKey::new_str(&rec.key).into_owned();
+            let version = version_from_u8(rec.version).unwrap_or(Version::V2);
+            let secs = snapshot.seconds_since_anchor(rec.last_access_unix_s);
+            let mtime = unix_secs_to_system_time(rec.inserted_at_unix_s);
+            make_discovered_entry(
+                key,
+                Generation::new(rec.generation),
+                version,
+                rec.data_size,
+                block_size,
+                mtime,
+                secs,
+                shared_context,
+            )
+        }
+    }
+}
+
+type ProbedFolderBatch = (String, FileType, Version, Vec<(String, u64)>);
+
+enum EitherBg {
+    Hydrate(Arc<PersistedSnapshot>),
+    ColdScan(Vec<OpenScanDir>, usize),
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn plan_store_startup<Fe: FileEntry>(
     evicting_map: &FsEvictingMap<'_, Fe>,
     anchor_time: &SystemTime,
     shared_context: &Arc<SharedContext>,
     block_size: u64,
     rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     migrate: bool,
-) -> Result<Generation, Error> {
-    #[expect(clippy::too_many_arguments)]
-    async fn process_entry<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
-        file_name: &str,
-        file_type: FileType,
-        version: Version,
-        atime: SystemTime,
-        mtime: Option<SystemTime>,
-        data_size: u64,
-        block_size: u64,
-        anchor_time: &SystemTime,
-        shared_context: &Arc<SharedContext>,
-    ) -> Result<Generation, Error> {
-        let (key, generation) = match version {
-            Version::Flat | Version::V1 => {
-                (key_from_file_v1(file_name, file_type)?, Generation::new(0))
-            }
-            Version::V2 => key_and_generation_from_file_v2(file_name, file_type)?,
-        };
-
-        let mut file_entry = Fe::create(
-            data_size,
-            block_size,
-            generation,
-            RwLock::new(EncodedFilePath {
-                shared_context: shared_context.clone(),
-                path_type: PathType::Content,
-                key: key.borrow().into_owned(),
-                generation,
-                version,
-            }),
-        );
-        file_entry.set_inserted_at(mtime);
-        let file_entry = Arc::new(file_entry);
-        let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
-            d
-        } else {
-            warn!(
-                %file_name,
-                atime = %humantime::format_rfc3339(atime),
-                anchor_time = %humantime::format_rfc3339(*anchor_time),
-                "File access time newer than FilesystemStore start time",
-            );
-            Duration::ZERO
-        };
-        let (inserted, _) = evicting_map
-            .insert_with_time_if(
-                key.into_owned().into(),
-                file_entry.clone(),
-                |present_entry, new_entry| present_entry.generation() < new_entry.generation(),
-                -i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
-            )
-            .await;
-        if !inserted {
-            // Older generations can survive a crash before deferred cleanup.
-            // Retire rejected files too so the next restart cannot revive them.
-            file_entry.unref().await;
+    temp_dirs_writable: bool,
+    eager_scan_max_entries: usize,
+    loaded_persisted: Option<LoadedPersistedIndex>,
+) -> Result<StartupPlan, Error> {
+    if let Some(persisted) = loaded_persisted {
+        let total = persisted.total_entries();
+        let next_generation = persisted.next_generation;
+        let snapshot = Arc::new(persisted.into_snapshot());
+        if total <= eager_scan_max_entries {
+            let order = snapshot.hydration_order();
+            let batch: Vec<_> = order
+                .into_iter()
+                .map(|slot| slot_to_discovered_entry(&snapshot, slot, block_size, shared_context))
+                .collect();
+            evicting_map
+                .insert_discovered_batch(batch, compare_discovered_generations, true, true)
+                .await;
+            return Ok(StartupPlan::Complete { next_generation });
         }
-        Ok(generation)
-    }
-
-    async fn read_files(
-        folder: Option<&str>,
-        shared_context: &SharedContext,
-    ) -> Result<Vec<(String, SystemTime, u64, bool, Option<SystemTime>)>, Error> {
-        // Note: In Dec 2024 this is for backwards compatibility with the old
-        // way files were stored on disk. Previously all files were in a single
-        // folder regardless of the StoreKey type. This allows old versions of
-        // nativelink file version to be upgraded at startup time.
-        // This logic can be removed once more time has passed.
-        let read_dir = folder.map_or_else(
-            || format!("{}/", shared_context.content_path),
-            |folder| format!("{}/{folder}/", shared_context.content_path),
-        );
-
-        let (_permit, dir_handle) = match fs::read_dir(read_dir).await {
-            Ok(dir_handle) => dir_handle.into_inner(),
-            Err(err) if err.code == Code::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(err).err_tip(
-                    || "Failed opening content directory for iterating in filesystem store",
-                );
-            }
-        };
-
-        let read_dir_stream = ReadDirStream::new(dir_handle);
-        read_dir_stream
-            .map(|dir_entry| async move {
-                let dir_entry = dir_entry.unwrap();
-                let file_name = dir_entry.file_name().into_string().unwrap();
-                let metadata = dir_entry
-                    .metadata()
-                    .await
-                    .err_tip(|| "Failed to get metadata in filesystem store")?;
-                // We need to filter out folders - we do not want to try to cache
-                // the per-version key folders.
-                let is_file = metadata.is_file()
-                    || ![
-                        STR_FOLDER_V2,
-                        DIGEST_FOLDER_V2,
-                        STR_FOLDER_V1,
-                        DIGEST_FOLDER_V1,
-                    ]
-                    .contains(&file_name.as_str());
-                // Using access time is not perfect, but better than random. We do not update the
-                // atime when a file is actually "touched", we rely on whatever the filesystem does
-                // when we read the file (usually update on read).
-                let atime = metadata
-                    .accessed()
-                    .or_else(|_| metadata.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                Result::<(String, SystemTime, u64, bool, Option<SystemTime>), Error>::Ok((
-                    file_name,
-                    atime,
-                    metadata.len(),
-                    is_file,
-                    metadata.modified().ok(),
-                ))
-            })
-            .buffer_unordered(SIMULTANEOUS_METADATA_READS)
-            .try_collect()
-            .await
-    }
-
-    /// Best effort: a failure leaves the source where it is, so the loader
-    /// still picks it up and a later startup retries.
-    fn migrate_file(
-        from_file: &OsStr,
-        to_file: &OsStr,
-        rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
-    ) {
-        if let Err(err) = rename_fn(from_file, to_file) {
-            warn!(?from_file, ?to_file, ?err, "Failed to migrate file");
-        } else {
-            debug!(?from_file, ?to_file, "Migrated file");
-        }
-    }
-
-    /// Note: In Dec 2024 this is for backwards compatibility with the old
-    /// way files were stored on disk. Previously all files were in a single
-    /// folder regardless of the [`StoreKey`] type.
-    async fn migrate_old_cache_1(
-        shared_context: &Arc<SharedContext>,
-        rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
-    ) -> Result<(), Error> {
-        let file_infos = read_files(None, shared_context).await?;
-        let from_path = &shared_context.content_path;
-        let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
-
-        for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
-            migrate_file(
-                &OsString::from(format!("{from_path}/{file_name}")),
-                &OsString::from(format!("{to_path}/{file_name}-0")),
-                rename_fn,
-            );
-        }
-        Ok(())
-    }
-
-    /// Moves [`Version::V1`] folders into [`Version::V2`].
-    async fn migrate_old_cache_2(
-        shared_context: &Arc<SharedContext>,
-        rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
-    ) -> Result<(), Error> {
-        for (legacy_folder, folder) in [
-            (DIGEST_FOLDER_V1, DIGEST_FOLDER_V2),
-            (STR_FOLDER_V1, STR_FOLDER_V2),
-        ] {
-            let file_infos = read_files(Some(legacy_folder), shared_context).await?;
-            let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
-            let to_path = format!("{}/{folder}", shared_context.content_path);
-
-            for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
-                migrate_file(
-                    &OsString::from(format!("{from_path}/{file_name}")),
-                    &OsString::from(format!("{to_path}/{file_name}-0")),
-                    rename_fn,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn add_folder_to_cache<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
-        anchor_time: &SystemTime,
-        shared_context: &Arc<SharedContext>,
-        block_size: u64,
-        folder: &str,
-        file_type: FileType,
-        version: Version,
-    ) -> Result<Generation, Error> {
-        let mut file_infos = read_files(Some(folder), shared_context).await?;
-        // Load older generations first. Otherwise cache pressure could evict a
-        // newer generation before an older file for that key is encountered.
-        if version == Version::V2 {
-            file_infos.sort_by_cached_key(|(file_name, ..)| {
-                key_and_generation_from_file_v2(file_name, file_type)
-                    .map_or(Generation::new(0), |(_, generation)| generation)
-            });
-        }
-
-        let path_root = format!("{}/{folder}", shared_context.content_path);
-
-        let mut max_generation = 0;
-
-        for (file_name, atime, data_size, _, mtime) in file_infos.into_iter().filter(|x| x.3) {
-            let result = process_entry(
-                evicting_map,
-                &file_name,
-                file_type,
-                version,
-                atime,
-                mtime,
-                data_size,
-                block_size,
-                anchor_time,
-                shared_context,
-            )
-            .await;
-
-            match result {
-                Ok(generation) => {
-                    max_generation = cmp::max(max_generation, generation.inner());
-                }
-                Err(err) => {
-                    warn!(?file_name, ?err, "Failed to add file to eviction cache",);
-                    // Ignore result.
-                    drop(fs::remove_file(format!("{path_root}/{file_name}")).await);
-                }
-            }
-        }
-        Ok(Generation::new(max_generation))
+        return Ok(StartupPlan::BackgroundHydrate {
+            next_generation,
+            snapshot,
+        });
     }
 
     if migrate {
-        migrate_old_cache_1(shared_context, rename_fn).await?;
-        migrate_old_cache_2(shared_context, rename_fn).await?;
+        migrate_legacy_caches(&shared_context.content_path, rename_fn).await?;
     }
 
-    let mut max_generation = 0;
+    let mut max_generation = 0_u64;
+
+    // Legacy locations (`Flat`, `d`, `s`) are empty on migrated stores; load them eagerly.
     for (folder, file_type, version) in [
         ("", FileType::Digest, Version::Flat),
         (DIGEST_FOLDER_V1, FileType::Digest, Version::V1),
         (STR_FOLDER_V1, FileType::String, Version::V1),
-        (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
-        (STR_FOLDER_V2, FileType::String, Version::V2),
     ] {
-        let generation = add_folder_to_cache(
-            evicting_map,
-            anchor_time,
-            shared_context,
-            block_size,
-            folder,
-            file_type,
-            version,
+        let path_root = if folder.is_empty() {
+            shared_context.content_path.clone()
+        } else {
+            format!("{}/{folder}", shared_context.content_path)
+        };
+        let dir_to_open = path_root.clone();
+        let raw_entries = spawn_blocking!(
+            "filesystem_store_read_legacy_dir",
+            move || -> Result<Vec<(String, u64)>, Error> {
+                let mut rd = match std::fs::read_dir(&dir_to_open) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => {
+                        return Err(Error::from(err).append(
+                            "Failed opening content directory for iterating in filesystem store",
+                        ));
+                    }
+                };
+                read_dir_chunk_sync(&mut rd, usize::MAX).map_err(Error::from)
+            }
         )
-        .await?;
-        max_generation = cmp::max(max_generation, generation.inner());
+        .await
+        .err_tip(|| "Failed joining legacy dir read")??;
+
+        let (parsed, folder_max) =
+            stat_and_parse_entries(path_root, file_type, version, raw_entries, true).await?;
+        max_generation = cmp::max(max_generation, folder_max);
+        if !parsed.is_empty() {
+            let batch: Vec<_> = parsed
+                .into_iter()
+                .map(|p| {
+                    let secs = seconds_since_anchor_from_atime(&p.file_name, p.atime, anchor_time);
+                    make_discovered_entry(
+                        p.key,
+                        p.generation,
+                        p.version,
+                        p.data_size,
+                        block_size,
+                        p.mtime,
+                        secs,
+                        shared_context,
+                    )
+                })
+                .collect();
+            evicting_map
+                .insert_discovered_batch(batch, compare_discovered_generations, false, true)
+                .await;
+        }
     }
 
-    Ok(Generation::new(max_generation.checked_add(1).ok_or_else(
-        || {
+    // Probe V2 folders (`s2`, `d2`) up to `eager_scan_max_entries`.
+    let content_root = shared_context.content_path.clone();
+    let (probed_batches, open_dirs) = spawn_blocking!(
+        "filesystem_store_probe_v2_dirs",
+        move || -> Result<(Vec<ProbedFolderBatch>, Vec<OpenScanDir>), Error> {
+            let mut remaining_budget = eager_scan_max_entries;
+            let mut overflowed = false;
+            let mut probed = Vec::new();
+            let mut unfinished = Vec::new();
+
+            for (folder, file_type, version) in [
+                (STR_FOLDER_V2, FileType::String, Version::V2),
+                (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
+            ] {
+                let path_root = format!("{content_root}/{folder}");
+                let mut rd = match std::fs::read_dir(&path_root) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(Error::from(err).append(
+                            "Failed opening content directory for iterating in filesystem store",
+                        ));
+                    }
+                };
+                if overflowed {
+                    unfinished.push(OpenScanDir {
+                        read_dir: rd,
+                        path_root,
+                        file_type,
+                        version,
+                    });
+                    continue;
+                }
+                // Read up to `remaining_budget + 1` to detect whether more entries remain.
+                let read_cap = remaining_budget.saturating_add(1);
+                let chunk = read_dir_chunk_sync(&mut rd, read_cap).map_err(Error::from)?;
+                if chunk.len() > remaining_budget {
+                    overflowed = true;
+                    remaining_budget = 0;
+                    probed.push((path_root.clone(), file_type, version, chunk));
+                    unfinished.push(OpenScanDir {
+                        read_dir: rd,
+                        path_root,
+                        file_type,
+                        version,
+                    });
+                } else {
+                    remaining_budget -= chunk.len();
+                    if !chunk.is_empty() {
+                        probed.push((path_root, file_type, version, chunk));
+                    }
+                }
+            }
+            Ok((probed, unfinished))
+        }
+    )
+    .await
+    .err_tip(|| "Failed joining V2 probe task")??;
+
+    let is_eager_complete = open_dirs.is_empty();
+    let mut initial_entries = 0_usize;
+
+    for (path_root, file_type, version, raw_entries) in probed_batches {
+        let (mut parsed, folder_max) =
+            stat_and_parse_entries(path_root, file_type, version, raw_entries, true).await?;
+        max_generation = cmp::max(max_generation, folder_max);
+        initial_entries += parsed.len();
+
+        if is_eager_complete {
+            // Match upstream eager startup: load older generations first so a
+            // newer generation is never evicted before an older file for the
+            // same key is visited.
+            parsed.sort_unstable_by_key(|p| p.generation);
+            let batch: Vec<_> = parsed
+                .into_iter()
+                .map(|p| {
+                    let secs = seconds_since_anchor_from_atime(&p.file_name, p.atime, anchor_time);
+                    make_discovered_entry(
+                        p.key,
+                        p.generation,
+                        p.version,
+                        p.data_size,
+                        block_size,
+                        p.mtime,
+                        secs,
+                        shared_context,
+                    )
+                })
+                .collect();
+            evicting_map
+                .insert_discovered_batch(batch, compare_discovered_generations, false, true)
+                .await;
+        } else {
+            // Order newest `atime` first so `demote_to_lru` places oldest at the eviction tail.
+            let mut batch: Vec<_> = parsed
+                .into_iter()
+                .map(|p| {
+                    let secs = seconds_since_anchor_from_atime(&p.file_name, p.atime, anchor_time);
+                    make_discovered_entry(
+                        p.key,
+                        p.generation,
+                        p.version,
+                        p.data_size,
+                        block_size,
+                        p.mtime,
+                        secs,
+                        shared_context,
+                    )
+                })
+                .collect();
+            batch.sort_unstable_by_key(|b| cmp::Reverse(b.2));
+            for sub in batch.chunks(DISCOVERED_INSERT_BATCH) {
+                evicting_map
+                    .insert_discovered_batch(
+                        sub.iter().cloned(),
+                        compare_discovered_generations,
+                        true,
+                        false,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    if is_eager_complete {
+        let next_gen = max_generation.checked_add(1).ok_or_else(|| {
             make_err!(
                 Code::ResourceExhausted,
                 "Filesystem generation counter exhausted"
             )
-        },
-    )?))
+        })?;
+        return Ok(StartupPlan::Complete {
+            next_generation: Generation::new(next_gen),
+        });
+    }
+
+    let temp_for_floor = shared_context.temp_path.clone();
+    let (next_gen, watermark_ceiling) =
+        spawn_blocking!("filesystem_store_generation_floor", move || {
+            compute_background_generation_floor(&temp_for_floor, max_generation, temp_dirs_writable)
+        })
+        .await
+        .err_tip(|| "Failed joining generation floor task")??;
+
+    Ok(StartupPlan::BackgroundColdScan {
+        next_generation: Generation::new(next_gen),
+        watermark_ceiling,
+        open_dirs,
+        initial_entries,
+    })
 }
 
-async fn prune_temp_path(temp_path: &str) -> Result<(), Error> {
-    async fn prune_temp_inner(temp_path: &str, subpath: &str) -> Result<(), Error> {
-        let (_permit, dir_handle) = match fs::read_dir(format!("{temp_path}/{subpath}")).await {
-            Ok(dir_handle) => dir_handle.into_inner(),
-            Err(err) if err.code == Code::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(err).err_tip(|| {
-                    "Failed opening temp directory to prune partial downloads in filesystem store"
-                });
-            }
+async fn run_background_hydration<Fe: FileEntry>(
+    weak_store: Weak<FilesystemStore<Fe>>,
+    snapshot: Arc<PersistedSnapshot>,
+) {
+    let started = Instant::now();
+    let snap_for_order = snapshot.clone();
+    let Ok(order) = spawn_blocking!("filesystem_store_hydration_order", move || {
+        snap_for_order.hydration_order()
+    })
+    .await
+    else {
+        if let Some(store) = weak_store.upgrade() {
+            store.startup_done_tx.send_replace(true);
+        }
+        return;
+    };
+    let total = order.len();
+    let chunk_size = {
+        let Some(store) = weak_store.upgrade() else {
+            return;
         };
+        store.test_hooks.hydration_insert_chunk()
+    };
 
-        let mut read_dir_stream = ReadDirStream::new(dir_handle);
-        while let Some(dir_entry) = read_dir_stream.next().await {
-            let path = dir_entry?.path();
-            if let Err(err) = fs::remove_file(&path).await {
-                warn!(?path, ?err, "Failed to delete file",);
+    for chunk in order.chunks(chunk_size) {
+        let Some(store) = weak_store.upgrade() else {
+            return;
+        };
+        if store.shutdown_requested.load(Ordering::Acquire) {
+            store.startup_done_tx.send_replace(true);
+            return;
+        }
+        let Some(promotion) = store.try_begin_promotion() else {
+            store.startup_done_tx.send_replace(true);
+            return;
+        };
+        let mut batch = Vec::with_capacity(chunk.len());
+        let mut claimed_keys = Vec::with_capacity(chunk.len());
+        let mut claimed_slots = ClaimedSlots::new(&snapshot);
+        for &slot in chunk {
+            if !snapshot.try_claim_slot(slot) {
+                continue;
+            }
+            claimed_slots.push(slot);
+            let discovered = slot_to_discovered_entry::<Fe>(
+                &snapshot,
+                slot,
+                store.block_size,
+                &store.shared_context,
+            );
+            let owned_key: StoreKey<'static> = discovered.0.clone().into();
+            if store.startup_removed.lock().contains(&owned_key) {
+                discovered.1.unref().await;
+                continue;
+            }
+            claimed_keys.push((owned_key, Arc::clone(&discovered.1)));
+            batch.push(discovered);
+        }
+        store
+            .test_hooks
+            .hydration_after_prepare
+            .wait_if_held()
+            .await;
+        if !batch.is_empty() {
+            store
+                .evicting_map
+                .insert_discovered_batch(batch, compare_discovered_generations, true, true)
+                .await;
+            for (key, candidate) in claimed_keys {
+                store.drop_hydrated_if_removed(&key, &candidate).await;
             }
         }
-        Ok(())
+        // Finish the claimed slots before releasing the permit: the permit's
+        // drop is what wakes waiters, and they test the slots.
+        drop(claimed_slots);
+        drop(promotion);
+        drop(store);
+        tokio::task::yield_now().await;
     }
 
-    for folder in [
-        STR_FOLDER_V2,
-        DIGEST_FOLDER_V2,
-        STR_FOLDER_V1,
-        DIGEST_FOLDER_V1,
-    ] {
-        prune_temp_inner(temp_path, folder).await?;
+    if let Some(store) = weak_store.upgrade() {
+        *store.persisted_snapshot.write() = None;
+        store.has_persisted_snapshot.store(false, Ordering::Release);
+        store.forget_startup_removed();
+        store.startup_done_tx.send_replace(true);
+        info!(
+            content_path = %store.shared_context.content_path,
+            hydrated_entries = total,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "Filesystem store finished background persisted-index hydration"
+        );
     }
-    Ok(())
+}
+
+fn open_v2_scan_dirs_sync(content_root: &str) -> Result<Vec<OpenScanDir>, Error> {
+    let mut dirs = Vec::new();
+    for (folder, file_type, version) in [
+        (STR_FOLDER_V2, FileType::String, Version::V2),
+        (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
+    ] {
+        let path_root = format!("{content_root}/{folder}");
+        match std::fs::read_dir(&path_root) {
+            Ok(rd) => dirs.push(OpenScanDir {
+                read_dir: rd,
+                path_root,
+                file_type,
+                version,
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(Error::from(err)
+                    .append("Failed opening content directory for iterating in filesystem store"));
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+async fn run_background_cold_scan<Fe: FileEntry>(
+    weak_store: Weak<FilesystemStore<Fe>>,
+    open_dirs: Vec<OpenScanDir>,
+    initial_entries: usize,
+) {
+    let started = Instant::now();
+    let mut dirs = open_dirs;
+    let mut attempt = 0_u32;
+    let (completed_all, total_scanned, scan_err) = loop {
+        match cold_scan_inner(weak_store.clone(), dirs, initial_entries).await {
+            Ok((true, total_scanned)) => break (true, total_scanned, None),
+            Ok((false, total_scanned)) => break (false, total_scanned, None),
+            Err(err) => {
+                attempt += 1;
+                let Some(store) = weak_store.upgrade() else {
+                    return;
+                };
+                if store.shutdown_requested.load(Ordering::Acquire)
+                    || attempt >= COLD_SCAN_MAX_ATTEMPTS
+                {
+                    break (false, initial_entries, Some(err));
+                }
+                warn!(
+                    content_path = %store.shared_context.content_path,
+                    attempt,
+                    ?err,
+                    "Filesystem store background directory scan failed; retrying"
+                );
+                let content_path = store.shared_context.content_path.clone();
+                drop(store);
+                sleep(COLD_SCAN_RETRY_BASE.saturating_mul(1 << (attempt - 1).min(4))).await;
+                let content_for_open = content_path.clone();
+                match spawn_blocking!("filesystem_store_reopen_cold_dirs", move || {
+                    open_v2_scan_dirs_sync(&content_for_open)
+                })
+                .await
+                .err_tip(|| "Failed joining filesystem store reopen cold dirs")
+                {
+                    Ok(Ok(reopened)) => dirs = reopened,
+                    Ok(Err(reopen_err)) => break (false, initial_entries, Some(reopen_err)),
+                    Err(join_err) => break (false, initial_entries, Some(join_err)),
+                }
+            }
+        }
+    };
+
+    let Some(store) = weak_store.upgrade() else {
+        return;
+    };
+    if let Some(err) = scan_err {
+        error!(
+            content_path = %store.shared_context.content_path,
+            ?err,
+            "Filesystem store background directory scan failed"
+        );
+        store.cold_scan_failed.store(true, Ordering::Release);
+    }
+    if completed_all {
+        info!(
+            content_path = %store.shared_context.content_path,
+            scanned_entries = total_scanned,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "Filesystem store finished background directory scan"
+        );
+        store.evicting_map.reorder_by_seconds_since_anchor().await;
+        drop(store.evicting_map.evict_to_capacity().await);
+    }
+    store.cold_scan_tracker.finish(completed_all);
+    store.forget_startup_removed();
+    store.startup_done_tx.send_replace(true);
+    if completed_all {
+        store.persist_index_after_cold_scan().await;
+    }
+}
+
+async fn cold_scan_inner<Fe: FileEntry>(
+    weak_store: Weak<FilesystemStore<Fe>>,
+    mut open_dirs: Vec<OpenScanDir>,
+    initial_entries: usize,
+) -> Result<(bool, usize), Error> {
+    let mut total_scanned = initial_entries;
+    let mut completed_all = true;
+
+    'dirs: while let Some(mut open_dir) = open_dirs.pop() {
+        loop {
+            let Some(store) = weak_store.upgrade() else {
+                return Ok((false, total_scanned));
+            };
+            if store.shutdown_requested.load(Ordering::Acquire) {
+                completed_all = false;
+                break 'dirs;
+            }
+            store
+                .test_hooks
+                .cold_scan_before_readdir
+                .wait_if_held()
+                .await;
+            if store.shutdown_requested.load(Ordering::Acquire) {
+                completed_all = false;
+                break 'dirs;
+            }
+            if store.test_hooks.consume_cold_scan_readdir_failure() {
+                return Err(make_err!(
+                    Code::Internal,
+                    "Injected filesystem store cold scan readdir failure"
+                ));
+            }
+            let readdir_chunk = store.test_hooks.cold_scan_readdir_chunk();
+            drop(store);
+
+            let path_root = open_dir.path_root.clone();
+            let file_type = open_dir.file_type;
+            let version = open_dir.version;
+            let mut rd = open_dir.read_dir;
+            let join_result = spawn_blocking!("filesystem_store_cold_readdir", move || {
+                let chunk = read_dir_chunk_sync(&mut rd, readdir_chunk);
+                (rd, chunk)
+            })
+            .await
+            .err_tip(|| "Failed joining filesystem store cold readdir")?;
+            let (rd_back, raw_chunk) = join_result;
+            let raw_chunk = raw_chunk.map_err(|err| {
+                Error::from(err).append(format!(
+                    "Failed reading directory entries under {path_root}"
+                ))
+            })?;
+            open_dir.read_dir = rd_back;
+            if raw_chunk.is_empty() {
+                break;
+            }
+
+            let Some(store) = weak_store.upgrade() else {
+                return Ok((false, total_scanned));
+            };
+            let allow_unlink = !store.shared_context.content_mutation_gate.is_frozen();
+            let (parsed, chunk_max_gen) = match stat_and_parse_entries(
+                path_root.clone(),
+                file_type,
+                version,
+                raw_chunk,
+                allow_unlink,
+            )
+            .await
+            {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    error!(
+                        content_path = %store.shared_context.content_path,
+                        path_root = %path_root,
+                        ?err,
+                        "Filesystem store cold scan failed to stat directory entries"
+                    );
+                    return Err(err);
+                }
+            };
+
+            if chunk_max_gen > 0 {
+                store.bump_generation_above(chunk_max_gen);
+            }
+            total_scanned += parsed.len();
+
+            let mut ready_batch = Vec::with_capacity(parsed.len());
+            let mut superseded_to_retire: Vec<Arc<Fe>> = Vec::new();
+            for p in parsed {
+                let secs =
+                    seconds_since_anchor_from_atime(&p.file_name, p.atime, &store.anchor_time);
+                let (borrow_key, entry, entry_secs) = make_discovered_entry::<Fe>(
+                    p.key.clone(),
+                    p.generation,
+                    p.version,
+                    p.data_size,
+                    store.block_size,
+                    p.mtime,
+                    secs,
+                    &store.shared_context,
+                );
+                if let Some(superseded_gen) = store.cold_scan_tracker.superseded_generation(&p.key)
+                    && p.generation.inner() < superseded_gen
+                {
+                    superseded_to_retire.push(entry);
+                    continue;
+                }
+                ready_batch.push((borrow_key, entry, entry_secs));
+            }
+            for stale in superseded_to_retire {
+                stale.unref().await;
+            }
+
+            ready_batch.sort_unstable_by_key(|b| cmp::Reverse(b.2));
+            drop(store);
+
+            for sub in ready_batch.chunks(DISCOVERED_INSERT_BATCH) {
+                let Some(store) = weak_store.upgrade() else {
+                    return Ok((false, total_scanned));
+                };
+                if store.shutdown_requested.load(Ordering::Acquire) {
+                    completed_all = false;
+                    break 'dirs;
+                }
+                store
+                    .test_hooks
+                    .cold_scan_before_insert
+                    .wait_if_held()
+                    .await;
+                if store.shutdown_requested.load(Ordering::Acquire) {
+                    completed_all = false;
+                    break 'dirs;
+                }
+                store
+                    .evicting_map
+                    .insert_discovered_batch(
+                        sub.iter().cloned(),
+                        compare_discovered_generations,
+                        true,
+                        false,
+                    )
+                    .await;
+                for (borrow_key, entry, _) in sub {
+                    let owned_key: StoreKey<'static> = borrow_key.clone().into();
+                    store.drop_scanned_if_superseded(&owned_key, entry).await;
+                }
+                store.cold_scan_tracker.notify_progress();
+                drop(store);
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    Ok((completed_all, total_scanned))
 }
 
 // Sometimes we get files to emplace that are identical to the existing files
@@ -1369,6 +2393,30 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     write_semaphore: Option<Semaphore>,
     /// A monotonic counter by which we stamp newly added files.
     next_generation: AtomicU64,
+    anchor_time: SystemTime,
+    temp_dirs_writable: bool,
+    generation_watermark_ceiling: AtomicU64,
+    persisted_snapshot: parking_lot::RwLock<Option<Arc<PersistedSnapshot>>>,
+    has_persisted_snapshot: AtomicBool,
+    cold_scan_tracker: Arc<ColdScanTracker>,
+    startup_done_tx: watch::Sender<bool>,
+    shutdown_requested: Arc<AtomicBool>,
+    startup_removed: parking_lot::Mutex<HashSet<StoreKey<'static>>>,
+    /// `(key, generation)` of every `emplace_file` between publishing its file
+    /// and finishing its map insert.
+    live_emplaced: parking_lot::Mutex<HashSet<(StoreKey<'static>, u64)>>,
+    /// When set, reads that miss the map during a cold scan report not-found
+    /// instead of waiting for the scan. Set on the action-cache store, where a
+    /// miss means re-execute; CAS reads keep waiting.
+    cold_scan_reads_miss: AtomicBool,
+    test_hooks: FilesystemStoreTestHooks,
+    mutation_epoch: Arc<AtomicU64>,
+    live_index_valid: AtomicBool,
+    index_write: TokioMutex<()>,
+    in_flight_promotions: AtomicUsize,
+    promotion_drain: Notify,
+    hydration_batch_notify: Notify,
+    cold_scan_failed: AtomicBool,
     /// See [`FlushCoalescer`]: amortizes the per-blob `F_FULLFSYNC` cost
     /// across concurrent uploads without weakening durability. `None` when
     /// the sentinel could not be created (e.g. read-only content volume);
@@ -1389,14 +2437,114 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     executable_variants_enabled: bool,
 }
 
+struct PromotionPermit<'a, Fe: FileEntry> {
+    store: &'a FilesystemStore<Fe>,
+}
+
+/// Marks every slot a batch claimed as finished when the batch ends, however
+/// it ends (completion, early return, or cancellation), so a reader waiting on
+/// a claimed slot waits for that batch alone.
+struct ClaimedSlots {
+    snapshot: Arc<PersistedSnapshot>,
+    slots: Vec<HydrationSlot>,
+}
+
+impl ClaimedSlots {
+    fn new(snapshot: &Arc<PersistedSnapshot>) -> Self {
+        Self {
+            snapshot: snapshot.clone(),
+            slots: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, slot: HydrationSlot) {
+        self.slots.push(slot);
+    }
+}
+
+impl Drop for ClaimedSlots {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            self.snapshot.mark_slot_finished(*slot);
+        }
+    }
+}
+
+/// Registers a live `emplace_file` generation so the cold scan's tombstone
+/// re-check does not retire the file that upload just published.
+struct LiveEmplace<Fe: FileEntry> {
+    store: Weak<FilesystemStore<Fe>>,
+    key: StoreKey<'static>,
+    generation: u64,
+}
+
+impl<Fe: FileEntry> Drop for LiveEmplace<Fe> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            store
+                .live_emplaced
+                .lock()
+                .remove(&(self.key.clone(), self.generation));
+        }
+    }
+}
+
+impl<Fe: FileEntry> Drop for PromotionPermit<'_, Fe> {
+    fn drop(&mut self) {
+        self.store.end_promotions();
+    }
+}
+
 impl<Fe: FileEntry> FilesystemStore<Fe> {
     pub async fn new(spec: &FilesystemSpec) -> Result<Arc<Self>, Error> {
         Self::new_with_timeout_and_rename_fn(spec, |from, to| std::fs::rename(from, to)).await
     }
 
+    pub async fn new_with_eager_scan_limit(
+        spec: &FilesystemSpec,
+        eager_scan_max_entries: usize,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_inner(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            eager_scan_max_entries,
+            FilesystemStoreTestHooks::default(),
+        )
+        .await
+    }
+
+    pub async fn new_with_test_hooks(
+        spec: &FilesystemSpec,
+        eager_scan_max_entries: usize,
+        test_hooks: FilesystemStoreTestHooks,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_inner(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            eager_scan_max_entries,
+            test_hooks,
+        )
+        .await
+    }
+
     pub async fn new_with_timeout_and_rename_fn(
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_inner(
+            spec,
+            rename_fn,
+            DEFAULT_EAGER_SCAN_MAX_ENTRIES,
+            FilesystemStoreTestHooks::default(),
+        )
+        .await
+    }
+
+    async fn new_inner(
+        spec: &FilesystemSpec,
+        rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
+        eager_scan_max_entries: usize,
+        test_hooks: FilesystemStoreTestHooks,
     ) -> Result<Arc<Self>, Error> {
         async fn create_subdirs(path: &str) -> Result<bool, Error> {
             let mut writable = true;
@@ -1414,14 +2562,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             Ok(writable)
         }
 
+        let startup_started = Instant::now();
         let now = SystemTime::now();
+        let block_size = if spec.block_size == 0 {
+            DEFAULT_BLOCK_SIZE
+        } else {
+            spec.block_size
+        };
+
+        // Check for a clean-shutdown persisted index before `create_subdirs`
+        // touches `content_path`, so directory `mtime`/`ctime` fingerprints match.
+        let content_for_idx = spec.content_path.clone();
+        let temp_for_idx = spec.temp_path.clone();
+        let loaded_persisted = spawn_blocking!("filesystem_store_load_index", move || {
+            try_load_persisted_index_sync(&content_for_idx, &temp_for_idx, block_size, now)
+        })
+        .await
+        .err_tip(|| "Failed joining persisted-index load task")?;
 
         let empty_policy = nativelink_config::stores::EvictionPolicy::default();
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
         let evicting_map = Arc::new(EvictingMap::new(eviction_policy, now));
 
         // Create the generation-aware temp and content directories.
-
         let temp_dirs_writable = create_subdirs(&spec.temp_path).await?;
         let content_dirs_writable = create_subdirs(&spec.content_path).await?;
         // Nothing to migrate into; skip the scan rather than warn per file.
@@ -1461,23 +2624,23 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             active_drop_spawns: AtomicU64::new(0),
             temp_path: spec.temp_path.clone(),
             content_path: spec.content_path.clone(),
+            content_mutation_gate: ContentMutationGate::new(),
         });
 
-        let block_size = if spec.block_size == 0 {
-            DEFAULT_BLOCK_SIZE
-        } else {
-            spec.block_size
-        };
-        let next_generation = add_files_to_cache(
+        prune_temp_path(&shared_context.temp_path).await?;
+
+        let plan = plan_store_startup(
             evicting_map.as_ref(),
             &now,
             &shared_context,
             block_size,
             rename_fn,
             migrate,
+            temp_dirs_writable,
+            eager_scan_max_entries,
+            loaded_persisted,
         )
         .await?;
-        prune_temp_path(&shared_context.temp_path).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
             DEFAULT_BUFF_SIZE
@@ -1503,7 +2666,46 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        let (
+            next_generation,
+            watermark_ceiling,
+            initial_snapshot,
+            is_cold_scan,
+            is_startup_done,
+            bg_action,
+        ) = match plan {
+            StartupPlan::Complete { next_generation } => {
+                (next_generation, 0, None, false, true, None)
+            }
+            StartupPlan::BackgroundHydrate {
+                next_generation,
+                snapshot,
+            } => (
+                next_generation,
+                0,
+                Some(snapshot.clone()),
+                false,
+                false,
+                Some(EitherBg::Hydrate(snapshot)),
+            ),
+            StartupPlan::BackgroundColdScan {
+                next_generation,
+                watermark_ceiling,
+                open_dirs,
+                initial_entries,
+            } => (
+                next_generation,
+                watermark_ceiling,
+                None,
+                true,
+                false,
+                Some(EitherBg::ColdScan(open_dirs, initial_entries)),
+            ),
+        };
+
+        let (startup_done_tx, _) = watch::channel(is_startup_done);
+        let has_snapshot = initial_snapshot.is_some();
+        let store = Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
             block_size,
@@ -1512,6 +2714,25 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             weak_self: weak_self.clone(),
             rename_fn,
             next_generation: AtomicU64::new(next_generation.inner()),
+            anchor_time: now,
+            temp_dirs_writable,
+            generation_watermark_ceiling: AtomicU64::new(watermark_ceiling),
+            persisted_snapshot: parking_lot::RwLock::new(initial_snapshot),
+            has_persisted_snapshot: AtomicBool::new(has_snapshot),
+            cold_scan_tracker: Arc::new(ColdScanTracker::new(is_cold_scan)),
+            startup_done_tx,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            startup_removed: parking_lot::Mutex::new(HashSet::new()),
+            live_emplaced: parking_lot::Mutex::new(HashSet::new()),
+            cold_scan_reads_miss: AtomicBool::new(false),
+            test_hooks,
+            mutation_epoch: Arc::new(AtomicU64::new(0)),
+            live_index_valid: AtomicBool::new(false),
+            index_write: TokioMutex::new(()),
+            in_flight_promotions: AtomicUsize::new(0),
+            promotion_drain: Notify::new(),
+            hydration_batch_notify: Notify::new(),
+            cold_scan_failed: AtomicBool::new(false),
             write_semaphore,
             #[cfg(target_os = "macos")]
             flush_coalescer,
@@ -1519,7 +2740,528 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             executable_locks: std::sync::Mutex::new(HashMap::new()),
             #[cfg(unix)]
             executable_variants_enabled,
-        }))
+        });
+
+        match bg_action {
+            Some(EitherBg::Hydrate(snapshot)) => {
+                let total = snapshot.digest_records.len() + snapshot.string_records.len();
+                info!(
+                    content_path = %store.shared_context.content_path,
+                    persisted_entries = total,
+                    next_generation = next_generation.inner(),
+                    startup_elapsed_ms = u64::try_from(startup_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "Filesystem store loaded persisted index; hydrating eviction map in background"
+                );
+                let weak = Arc::downgrade(&store);
+                background_spawn!(
+                    "filesystem_store_hydrate_index",
+                    run_background_hydration(weak, snapshot)
+                );
+            }
+            Some(EitherBg::ColdScan(open_dirs, initial_entries)) => {
+                info!(
+                    content_path = %store.shared_context.content_path,
+                    initial_entries,
+                    next_generation = next_generation.inner(),
+                    startup_elapsed_ms = u64::try_from(startup_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "Filesystem store ready; continuing cold directory scan in background"
+                );
+                let weak = Arc::downgrade(&store);
+                background_spawn!(
+                    "filesystem_store_cold_scan",
+                    run_background_cold_scan(weak, open_dirs, initial_entries)
+                );
+            }
+            None => {}
+        }
+
+        Ok(store)
+    }
+
+    pub fn is_background_scan_complete(&self) -> bool {
+        *self.startup_done_tx.borrow()
+    }
+
+    pub async fn wait_for_background_scan(&self) {
+        let mut rx = self.startup_done_tx.subscribe();
+        drop(rx.wait_for(|done| *done).await);
+    }
+
+    fn bump_generation_above(&self, seen_generation: u64) {
+        if let Some(min_next) = seen_generation.checked_add(1) {
+            self.next_generation.fetch_max(min_next, Ordering::AcqRel);
+        }
+    }
+
+    /// Makes reads that miss the map during a cold scan report not-found
+    /// instead of waiting for the scan. For the action cache, where a miss
+    /// re-executes the action; CAS stores leave this off.
+    pub fn set_cold_scan_reads_miss(&self, enabled: bool) {
+        self.cold_scan_reads_miss.store(enabled, Ordering::Release);
+    }
+
+    fn key_was_removed(&self, key: &StoreKey<'_>) -> bool {
+        self.startup_removed
+            .lock()
+            .contains(&key.borrow().into_owned())
+    }
+
+    fn record_startup_removed(&self, key: StoreKey<'static>) {
+        if self.has_persisted_snapshot.load(Ordering::Acquire)
+            || self.cold_scan_tracker.active.load(Ordering::Acquire)
+        {
+            self.startup_removed.lock().insert(key);
+        }
+    }
+
+    fn clear_startup_removed(&self, key: &StoreKey<'_>) {
+        if !self.has_persisted_snapshot.load(Ordering::Acquire)
+            && !self.cold_scan_tracker.active.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.startup_removed
+            .lock()
+            .remove(&key.borrow().into_owned());
+    }
+
+    fn forget_startup_removed(&self) {
+        self.startup_removed.lock().clear();
+    }
+
+    async fn drop_hydrated_if_removed(&self, key: &StoreKey<'static>, candidate: &Arc<Fe>) {
+        if !self.key_was_removed(key) {
+            return;
+        }
+        let _ = self
+            .evicting_map
+            .remove_if(key, |present| Arc::ptr_eq(present, candidate))
+            .await;
+    }
+
+    async fn drop_scanned_if_superseded(&self, key: &StoreKey<'static>, candidate: &Arc<Fe>) {
+        let candidate_generation = candidate.generation().inner();
+        // A live upload published this file; its own insert decides its fate.
+        if self
+            .live_emplaced
+            .lock()
+            .contains(&(key.clone(), candidate_generation))
+        {
+            return;
+        }
+        let superseded = self.cold_scan_tracker.superseded_generation(key);
+        if !self.key_was_removed(key)
+            && superseded.is_none_or(|tombstone| candidate_generation >= tombstone)
+        {
+            return;
+        }
+        let _ = self
+            .evicting_map
+            .remove_if(key, |present| Arc::ptr_eq(present, candidate))
+            .await;
+    }
+
+    fn end_promotions(&self) {
+        if self.in_flight_promotions.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.promotion_drain.notify_waiters();
+        }
+        self.hydration_batch_notify.notify_waiters();
+    }
+
+    fn try_begin_promotion(&self) -> Option<PromotionPermit<'_, Fe>> {
+        self.in_flight_promotions.fetch_add(1, Ordering::SeqCst);
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            self.end_promotions();
+            return None;
+        }
+        Some(PromotionPermit { store: self })
+    }
+
+    async fn wait_for_in_flight_promotions(&self) {
+        loop {
+            let notified = self.promotion_drain.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight_promotions.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn ensure_key_promoted(&self, key: &StoreKey<'_>) {
+        let wait_for_cold_scan = !self.cold_scan_reads_miss.load(Ordering::Acquire);
+        self.ensure_keys_promoted(core::slice::from_ref(key), wait_for_cold_scan)
+            .await;
+    }
+
+    async fn ensure_keys_promoted(&self, keys: &[StoreKey<'_>], wait_for_cold_scan: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        // Without a snapshot the only remaining work is waiting for the scan.
+        if !(self.has_persisted_snapshot.load(Ordering::Acquire)
+            || (wait_for_cold_scan && self.cold_scan_tracker.active.load(Ordering::Acquire)))
+        {
+            return;
+        }
+        let mut missing = Vec::new();
+        for key in keys {
+            let owned = key.borrow().into_owned();
+            if self.evicting_map.contains_key(&owned) || self.key_was_removed(&owned) {
+                continue;
+            }
+            missing.push(owned);
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        if self.has_persisted_snapshot.load(Ordering::Acquire) {
+            self.promote_from_snapshot(&missing).await;
+            missing
+                .retain(|key| !self.evicting_map.contains_key(key) && !self.key_was_removed(key));
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        if wait_for_cold_scan {
+            self.wait_for_cold_keys(&missing).await;
+        }
+    }
+
+    async fn wait_for_cold_keys(&self, keys: &[StoreKey<'static>]) {
+        if keys.is_empty() || !self.cold_scan_tracker.active.load(Ordering::Acquire) {
+            return;
+        }
+        join_all(keys.iter().map(|key| self.wait_for_cold_key(key))).await;
+    }
+
+    async fn wait_for_cold_key(&self, key: &StoreKey<'static>) {
+        loop {
+            if self.evicting_map.contains_key(key) || self.key_was_removed(key) {
+                return;
+            }
+            let notified = self.cold_scan_tracker.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.evicting_map.contains_key(key)
+                || self.key_was_removed(key)
+                || !self.cold_scan_tracker.active.load(Ordering::Acquire)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn promote_from_snapshot(&self, keys: &[StoreKey<'static>]) {
+        let Some(promotion) = self.try_begin_promotion() else {
+            return;
+        };
+        let snapshot = self.persisted_snapshot.read().clone();
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let mut batch = Vec::new();
+        let mut claimed_keys = Vec::new();
+        let mut claimed_slots = ClaimedSlots::new(&snapshot);
+        let mut waiting = Vec::new();
+        for key in keys {
+            if self.evicting_map.contains_key(key) || self.key_was_removed(key) {
+                continue;
+            }
+            let Some(slot) = snapshot.slot_for_key(key) else {
+                continue;
+            };
+            if snapshot.is_slot_consumed(slot) || !snapshot.try_claim_slot(slot) {
+                waiting.push(key.clone());
+                continue;
+            }
+            claimed_slots.push(slot);
+            if self.key_was_removed(key) {
+                continue;
+            }
+            let discovered = slot_to_discovered_entry::<Fe>(
+                &snapshot,
+                slot,
+                self.block_size,
+                &self.shared_context,
+            );
+            claimed_keys.push((key.clone(), Arc::clone(&discovered.1)));
+            batch.push(discovered);
+        }
+        if !batch.is_empty() {
+            self.evicting_map
+                .insert_discovered_batch(batch, compare_discovered_generations, false, true)
+                .await;
+            for (key, candidate) in claimed_keys {
+                self.drop_hydrated_if_removed(&key, &candidate).await;
+            }
+        }
+        drop(claimed_slots);
+        drop(promotion);
+        for key in waiting {
+            self.wait_for_claimed_snapshot_key(&key).await;
+        }
+    }
+
+    async fn wait_for_claimed_snapshot_key(&self, key: &StoreKey<'static>) {
+        loop {
+            if self.evicting_map.contains_key(key) || self.key_was_removed(key) {
+                return;
+            }
+            let Some(snapshot) = self.persisted_snapshot.read().clone() else {
+                return;
+            };
+            // `lookup_key` is None when the slot is missing or already claimed.
+            // Missing → not our wait. Claimed → wait for the claiming batch.
+            let Some(slot) = snapshot.slot_for_key(key) else {
+                return;
+            };
+            if snapshot.lookup_key(key).is_some() || snapshot.is_slot_finished(slot) {
+                // Unclaimed, or the claiming batch has finished; the key may
+                // have been evicted again since.
+                return;
+            }
+            let notified = self.hydration_batch_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.evicting_map.contains_key(key)
+                || self.key_was_removed(key)
+                || snapshot.is_slot_finished(slot)
+            {
+                return;
+            }
+            if self.persisted_snapshot.read().is_none() {
+                return;
+            }
+            drop(snapshot);
+            notified.await;
+        }
+    }
+
+    fn note_mutation(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.live_index_valid.swap(false, Ordering::AcqRel) {
+            self.unlink_persisted_index();
+        }
+    }
+
+    fn unlink_persisted_index(&self) {
+        let path = format!("{}/{PERSISTED_INDEX_FILE}", self.shared_context.temp_path);
+        background_spawn!("filesystem_store_unlink_index", async move {
+            if let Err(err) = fs::remove_file(&path).await
+                && err.code != Code::NotFound
+            {
+                warn!(
+                    ?path,
+                    ?err,
+                    "Failed to unlink stale persisted filesystem index"
+                );
+            }
+        });
+    }
+
+    async fn write_index_from_map_snapshot(
+        &self,
+        cancel_epoch: Option<u64>,
+    ) -> Result<Option<usize>, Error> {
+        let _write_guard = self.index_write.lock().await;
+        let is_bg_cancelled = || {
+            cancel_epoch.is_some_and(|epoch| {
+                self.shutdown_requested.load(Ordering::Acquire)
+                    || self.mutation_epoch.load(Ordering::Acquire) != epoch
+            })
+        };
+        if is_bg_cancelled() {
+            return Ok(None);
+        }
+        let anchor_unix_s = system_time_to_unix_secs(self.anchor_time);
+        let snapshots = self.evicting_map.snapshot_entries_mru_to_lru();
+        let mut to_persist = Vec::with_capacity(snapshots.len());
+        for (idx, snap) in snapshots.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 12 && is_bg_cancelled() {
+                return Ok(None);
+            }
+            let encoded = snap.data.get_encoded_file_path().read().await;
+            if encoded.path_type != PathType::Content {
+                continue;
+            }
+            let key = encoded.key.clone();
+            let version = encoded.version;
+            drop(encoded);
+            let last_access_unix_s =
+                anchor_unix_s.saturating_add(i64::from(snap.seconds_since_anchor));
+            let inserted_at_unix_s = snap
+                .data
+                .inserted_at()
+                .map_or(i64::MIN, system_time_to_unix_secs);
+            to_persist.push(EntryToPersist {
+                key,
+                data_size: snap.data.data_size(),
+                generation: snap.data.generation(),
+                version,
+                last_access_unix_s,
+                inserted_at_unix_s,
+            });
+        }
+
+        let content_path = self.shared_context.content_path.clone();
+        let temp_path = self.shared_context.temp_path.clone();
+        let block_size = self.block_size;
+        let next_gen = self.next_generation.load(Ordering::Acquire);
+        let shutdown_requested = Arc::clone(&self.shutdown_requested);
+        let mutation_epoch = Arc::clone(&self.mutation_epoch);
+        spawn_blocking!("filesystem_store_write_index", move || {
+            write_persisted_index_sync(
+                &content_path,
+                &temp_path,
+                block_size,
+                next_gen,
+                to_persist,
+                || {
+                    cancel_epoch.is_some_and(|epoch| {
+                        shutdown_requested.load(Ordering::Acquire)
+                            || mutation_epoch.load(Ordering::Acquire) != epoch
+                    })
+                },
+            )
+        })
+        .await
+        .err_tip(|| "Failed joining persisted-index write task")?
+    }
+
+    async fn persist_index_after_cold_scan(&self) {
+        if !self.temp_dirs_writable || self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        match self.write_index_from_map_snapshot(Some(epoch)).await {
+            Ok(Some(count)) => {
+                info!(
+                    content_path = %self.shared_context.content_path,
+                    persisted_entries = count,
+                    "Persisted filesystem store index after background directory scan"
+                );
+                if self.shutdown_requested.load(Ordering::Acquire)
+                    || self.mutation_epoch.load(Ordering::Acquire) != epoch
+                {
+                    self.unlink_persisted_index();
+                    return;
+                }
+                self.live_index_valid.store(true, Ordering::Release);
+            }
+            Ok(None) => {
+                debug!(
+                    content_path = %self.shared_context.content_path,
+                    "Cancelled post-cold-scan filesystem index write due to shutdown or mutation"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    content_path = %self.shared_context.content_path,
+                    ?err,
+                    "Failed persisting filesystem store index after background directory scan"
+                );
+            }
+        }
+    }
+
+    async fn drain_pending_hydration(&self) {
+        let pending_snap = self.persisted_snapshot.write().take();
+        self.has_persisted_snapshot.store(false, Ordering::Release);
+        let Some(snapshot) = pending_snap else {
+            return;
+        };
+        let order = snapshot.hydration_order();
+        for chunk in order.chunks(4_096) {
+            let mut batch = Vec::with_capacity(chunk.len());
+            let mut claimed_keys = Vec::with_capacity(chunk.len());
+            for &slot in chunk {
+                if !snapshot.try_claim_slot(slot) {
+                    continue;
+                }
+                let discovered = slot_to_discovered_entry::<Fe>(
+                    &snapshot,
+                    slot,
+                    self.block_size,
+                    &self.shared_context,
+                );
+                let owned_key: StoreKey<'static> = discovered.0.clone().into();
+                if self.startup_removed.lock().contains(&owned_key) {
+                    discovered.1.unref().await;
+                    continue;
+                }
+                claimed_keys.push((owned_key, Arc::clone(&discovered.1)));
+                batch.push(discovered);
+            }
+            if !batch.is_empty() {
+                self.evicting_map
+                    .insert_discovered_batch(batch, compare_discovered_generations, true, false)
+                    .await;
+                for (key, candidate) in claimed_keys {
+                    self.drop_hydrated_if_removed(&key, &candidate).await;
+                }
+            }
+        }
+    }
+
+    /// Freezes `content_path` mutations and writes `{temp_path}/content.index`
+    /// so the next startup skips directory and inode scanning.
+    pub async fn persist_index_on_shutdown(&self) {
+        let started = Instant::now();
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+
+        self.wait_for_background_scan().await;
+        self.wait_for_in_flight_promotions().await;
+        if !self.cold_scan_tracker.completed.load(Ordering::Acquire) {
+            info!(
+                content_path = %self.shared_context.content_path,
+                "Skipping persisted filesystem index save because cold background scan had not finished"
+            );
+            return;
+        }
+        if !self.temp_dirs_writable {
+            return;
+        }
+
+        self.shared_context
+            .content_mutation_gate
+            .freeze_and_drain()
+            .await;
+        self.test_hooks.persist_after_freeze.wait_if_held().await;
+        self.drain_pending_hydration().await;
+        self.forget_startup_removed();
+        if self.live_index_valid.load(Ordering::Acquire) {
+            info!(
+                content_path = %self.shared_context.content_path,
+                "Reusing live filesystem store index on shutdown"
+            );
+            return;
+        }
+
+        match self.write_index_from_map_snapshot(None).await {
+            Ok(Some(count)) => {
+                let next_gen = self.next_generation.load(Ordering::Acquire);
+                info!(
+                    content_path = %self.shared_context.content_path,
+                    persisted_entries = count,
+                    next_generation = next_gen,
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "Persisted filesystem store index on clean shutdown"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    content_path = %self.shared_context.content_path,
+                    ?err,
+                    "Failed persisting filesystem store index on shutdown"
+                );
+            }
+        }
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {
@@ -1541,8 +3283,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     fn get_and_update_generation(&self) -> Result<Generation, Error> {
-        self.next_generation
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+        let assigned = self
+            .next_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
                 generation.checked_add(1)
             })
             .map(Generation::new)
@@ -1551,7 +3294,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     Code::ResourceExhausted,
                     "Filesystem generation counter exhausted"
                 )
-            })
+            })?;
+        let ceiling = self.generation_watermark_ceiling.load(Ordering::Acquire);
+        if ceiling != 0 && assigned.inner() >= ceiling && self.temp_dirs_writable {
+            let new_ceiling = assigned.inner().saturating_add(GENERATION_WATERMARK_STEP);
+            if self
+                .generation_watermark_ceiling
+                .compare_exchange(ceiling, new_ceiling, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let temp_path = self.shared_context.temp_path.clone();
+                background_spawn!("filesystem_store_bump_watermark", async move {
+                    if let Ok(Err(err)) =
+                        spawn_blocking!("filesystem_store_write_watermark", move || {
+                            write_generation_watermark_sync(&temp_path, new_ceiling)
+                        })
+                        .await
+                    {
+                        warn!(?err, "Failed persisting generation watermark ceiling");
+                    }
+                });
+            }
+        }
+        Ok(assigned)
     }
 
     /// Path of the read-only executable (0o555) variant for `digest`.
@@ -1595,6 +3360,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .collect();
         let mut indexed = vec![None; hit_keys.len()];
         if !hit_keys.is_empty() {
+            self.ensure_keys_promoted(&hit_keys, true).await;
             self.evicting_map
                 .sizes_for_keys(hit_keys.iter(), &mut indexed, false /* peek */)
                 .await;
@@ -1911,8 +3677,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                  Callers must materialise empty files directly rather than going through get_file_entry_for_digest."
             ));
         }
+        let key: StoreKey<'static> = (*digest).into();
+        self.ensure_key_promoted(&key).await;
         self.evicting_map
-            .get(&digest.into())
+            .get(&key)
             .await
             .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
     }
@@ -1979,8 +3747,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // Each generation owns a distinct content path. Publish the file before
         // inserting it into the map, so readers only observe completed renames.
         // A delayed unref of another generation cannot touch this file.
+        // The cold-scan tracker records this generation before rename, so the
+        // scan retires older on-disk files without a per-key directory walk.
         let evicting_map = self.evicting_map.clone();
+        let cold_scan_tracker = self.cold_scan_tracker.clone();
         let rename_fn = self.rename_fn;
+        let test_hooks = self.test_hooks.clone();
+        let weak_store = self.weak_self.clone();
 
         // We need to guarantee that this will get to the end even if the parent future is dropped.
         // See: https://github.com/TraceMachina/nativelink/issues/495
@@ -1993,7 +3766,30 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 return Ok(());
             }
 
+            let shared_context = {
+                let encoded_file_path = entry.get_encoded_file_path().read().await;
+                encoded_file_path.shared_context.clone()
+            };
+            let Some(mutation_permit) = shared_context.content_mutation_gate.try_begin() else {
+                return Err(make_err!(
+                    Code::Unavailable,
+                    "Filesystem store is shutting down"
+                ));
+            };
+
             let mut encoded_file_path = entry.get_encoded_file_path().write().await;
+
+            // Held until the map insert below resolves, so a cold scan that
+            // reads the renamed file in between does not retire it.
+            let _live_emplace = weak_store.upgrade().map(|store| {
+                let generation = entry.generation().inner();
+                store.live_emplaced.lock().insert((key.clone(), generation));
+                LiveEmplace {
+                    store: weak_store.clone(),
+                    key: key.clone(),
+                    generation,
+                }
+            });
 
             let final_path = get_file_path_raw(
                 &PathType::Content,
@@ -2027,6 +3823,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     warn!(?err, ?from_path, "Failed to set CAS blob read-only");
                 }
             }
+            // Record the generation before rename so a concurrent cold scan that
+            // observes the new filename cannot treat equality as stale and unref
+            // the live file.
+            cold_scan_tracker.record_superseded(&key, entry.generation().inner());
             let result = (rename_fn)(&from_path, &final_path).err_tip(|| {
                 format!(
                     "Failed to rename temp file to final path {}",
@@ -2045,18 +3845,37 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             encoded_file_path.key = key.clone();
             // Insertion can unref this entry immediately under cache pressure.
             drop(encoded_file_path);
+            test_hooks.emplace_after_rename.wait_if_held().await;
             let (inserted, _) = evicting_map
                 .insert_if(key.clone().into(), entry.clone(), |present, new| {
                     present.generation() < new.generation()
                 })
                 .await;
-            if !inserted {
-                // A newer upload completed first. Retire our unindexed content
-                // file too, so it cannot leak or reappear after a restart.
-                info!(%key, "Newer generation already emplaced, dropping");
-                evicting_map.record_duplicate(&entry, "generation_race");
-                entry.unref().await;
+            if let Some(store) = weak_store.upgrade() {
+                store.note_mutation();
+                if inserted {
+                    store.clear_startup_removed(&key);
+                }
             }
+            if !inserted {
+                let same_generation = evicting_map
+                    .get(&key)
+                    .await
+                    .is_some_and(|present| present.generation() == entry.generation());
+                if same_generation {
+                    // The cold scan already indexed this published file.
+                    if let Some(store) = weak_store.upgrade() {
+                        store.clear_startup_removed(&key);
+                    }
+                } else {
+                    // A newer upload completed first. Retire our unindexed content
+                    // file too, so it cannot leak or reappear after a restart.
+                    info!(%key, "Newer generation already emplaced, dropping");
+                    evicting_map.record_duplicate(&entry, "generation_race");
+                    entry.unref().await;
+                }
+            }
+            drop(mutation_permit);
             Ok(())
         })
         .await
@@ -2166,7 +3985,46 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
     }
 
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
-        Ok(self.evicting_map.remove(&key.into_owned()).await)
+        let owned_key = key.into_owned();
+        let scan_active = self.cold_scan_tracker.active.load(Ordering::Acquire);
+        self.record_startup_removed(owned_key.clone());
+        let tombstone = self.next_generation.load(Ordering::Acquire);
+        self.cold_scan_tracker
+            .record_superseded(&owned_key, tombstone);
+        let snapshot = self.persisted_snapshot.read().clone();
+        let mut known_from_snapshot = false;
+        if let Some(snapshot) = snapshot
+            && let Some(slot) = snapshot.slot_for_key(&owned_key)
+        {
+            known_from_snapshot = true;
+            if snapshot.try_claim_slot(slot) {
+                let mut claimed_slots = ClaimedSlots::new(&snapshot);
+                claimed_slots.push(slot);
+                let discovered = slot_to_discovered_entry::<Fe>(
+                    &snapshot,
+                    slot,
+                    self.block_size,
+                    &self.shared_context,
+                );
+                self.evicting_map
+                    .insert_discovered_batch(
+                        [discovered],
+                        compare_discovered_generations,
+                        false,
+                        true,
+                    )
+                    .await;
+                drop(claimed_slots);
+                self.hydration_batch_notify.notify_waiters();
+            }
+        }
+        self.note_mutation();
+        let removed = self.evicting_map.remove(&owned_key).await;
+        // During a cold scan a not-yet-indexed on-disk file is retired by the
+        // tombstone rather than a per-key directory walk. During hydration a
+        // key still only in the snapshot (possibly already claimed by the
+        // hydrator) is the same: the caller removed it.
+        Ok(removed || scan_active || known_from_snapshot)
     }
 
     async fn has_with_results(
@@ -2174,6 +4032,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
+        // Existence checks during a cold scan must not wait for the scan.
+        // Reporting a not-yet-indexed entry as missing is safe: the client
+        // re-uploads or re-executes, and `record_superseded` retires the older
+        // file. Reads still wait via `ensure_key_promoted`.
+        self.ensure_keys_promoted(keys, false).await;
         let own_keys = keys
             .iter()
             .map(|sk| sk.borrow().into_owned())
@@ -2358,6 +4221,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             return Ok(());
         }
         let owned_key = key.into_owned();
+        self.ensure_key_promoted(&owned_key).await;
         let entry = self.evicting_map.get(&owned_key).await.ok_or_else(|| {
             make_err!(
                 Code::NotFound,
@@ -2457,6 +4321,12 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
         let stat = tokio::fs::metadata(&content_path);
         match timeout(HEALTH_PROBE_TIMEOUT, stat).await {
             Ok(Ok(meta)) if meta.is_dir() => {
+                if self.cold_scan_failed.load(Ordering::Acquire) {
+                    return HealthStatus::new_failed(
+                        self,
+                        "Filesystem store background directory scan failed; some on-disk entries are untracked".into(),
+                    );
+                }
                 HealthStatus::new_ok(self, "FilesystemStore::check_health: ok".into())
             }
             Ok(Ok(_)) => HealthStatus::new_failed(
