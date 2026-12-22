@@ -987,6 +987,25 @@ impl ColdScanTracker {
         }
     }
 
+    /// A live upload published `generation`. If a concurrent `remove()` raised
+    /// the tombstone above that, lower it so a later scan chunk cannot retire
+    /// the file `emplace_file` just accepted.
+    fn accept_generation(&self, key: &StoreKey<'_>, generation: u64) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.superseded.lock();
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        let owned = key.borrow().into_owned();
+        if let Some(tombstone) = map.get_mut(&owned)
+            && *tombstone > generation
+        {
+            *tombstone = generation;
+        }
+    }
+
     fn superseded_generation(&self, key: &StoreKey<'static>) -> Option<u64> {
         if !self.active.load(Ordering::Acquire) {
             return None;
@@ -1061,7 +1080,12 @@ impl TestBarrier {
 pub struct FilesystemStoreTestHooks {
     cold_scan_before_readdir: Arc<TestBarrier>,
     cold_scan_before_insert: Arc<TestBarrier>,
+    cold_scan_after_insert: Arc<TestBarrier>,
     emplace_after_rename: Arc<TestBarrier>,
+    observe_cold_scan: Arc<AtomicBool>,
+    reopen_cold_scan_dir: Arc<AtomicBool>,
+    cold_scan_observed: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
+    cold_scan_skipped_live: Arc<parking_lot::Mutex<Vec<(StoreKey<'static>, u64)>>>,
     hydration_after_prepare: Arc<TestBarrier>,
     persist_after_snapshot: Arc<TestBarrier>,
     persist_before_live: Arc<TestBarrier>,
@@ -1079,7 +1103,12 @@ impl Default for FilesystemStoreTestHooks {
         Self {
             cold_scan_before_readdir: Arc::new(TestBarrier::new()),
             cold_scan_before_insert: Arc::new(TestBarrier::new()),
+            cold_scan_after_insert: Arc::new(TestBarrier::new()),
             emplace_after_rename: Arc::new(TestBarrier::new()),
+            observe_cold_scan: Arc::new(AtomicBool::new(false)),
+            reopen_cold_scan_dir: Arc::new(AtomicBool::new(false)),
+            cold_scan_observed: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cold_scan_skipped_live: Arc::new(parking_lot::Mutex::new(Vec::new())),
             hydration_after_prepare: Arc::new(TestBarrier::new()),
             persist_after_snapshot: Arc::new(TestBarrier::new()),
             persist_before_live: Arc::new(TestBarrier::new()),
@@ -1211,6 +1240,70 @@ impl FilesystemStoreTestHooks {
 
     pub async fn wait_until_cold_scan_before_insert_paused(&self) {
         self.cold_scan_before_insert.wait_until_waiting().await;
+    }
+
+    pub fn hold_cold_scan_after_insert(&self) {
+        self.cold_scan_after_insert.hold();
+    }
+
+    pub fn release_cold_scan_after_insert(&self) {
+        self.cold_scan_after_insert.release();
+    }
+
+    pub async fn wait_until_cold_scan_after_insert_paused(&self) {
+        self.cold_scan_after_insert.wait_until_waiting().await;
+    }
+
+    pub fn capture_cold_scan_observations(&self) {
+        self.observe_cold_scan.store(true, Ordering::Release);
+    }
+
+    /// After the next `hold_cold_scan_before_readdir` resume, replace the
+    /// current directory iterator with a fresh `read_dir`. Use this when a
+    /// test publishes a file while the scan is paused so discovery does not
+    /// depend on an already-consumed iterator yielding a rename.
+    pub fn reopen_cold_scan_dir_on_resume(&self) {
+        self.reopen_cold_scan_dir.store(true, Ordering::Release);
+    }
+
+    fn consume_reopen_cold_scan_dir(&self) -> bool {
+        self.reopen_cold_scan_dir.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn cold_scan_observed(&self, key: &StoreKey<'_>, generation: u64) -> bool {
+        self.cold_scan_observed
+            .lock()
+            .iter()
+            .any(|(observed_key, observed_gen)| observed_key == key && *observed_gen == generation)
+    }
+
+    pub fn cold_scan_observed_entries(&self) -> Vec<(StoreKey<'static>, u64)> {
+        self.cold_scan_observed.lock().clone()
+    }
+
+    pub fn cold_scan_skipped_live(&self, key: &StoreKey<'_>, generation: u64) -> bool {
+        self.cold_scan_skipped_live
+            .lock()
+            .iter()
+            .any(|(observed_key, observed_gen)| observed_key == key && *observed_gen == generation)
+    }
+
+    fn note_cold_scan_observed(&self, key: &StoreKey<'static>, generation: u64) {
+        if !self.observe_cold_scan.load(Ordering::Acquire) {
+            return;
+        }
+        self.cold_scan_observed
+            .lock()
+            .push((key.clone(), generation));
+    }
+
+    fn note_cold_scan_skipped_live(&self, key: &StoreKey<'static>, generation: u64) {
+        if !self.observe_cold_scan.load(Ordering::Acquire) {
+            return;
+        }
+        self.cold_scan_skipped_live
+            .lock()
+            .push((key.clone(), generation));
     }
 
     pub fn set_hydration_insert_chunk(&self, chunk: u64) {
@@ -2136,6 +2229,22 @@ async fn cold_scan_inner<Fe: FileEntry>(
                 completed_all = false;
                 break 'dirs;
             }
+            if store.test_hooks.consume_reopen_cold_scan_dir() {
+                let path_root = open_dir.path_root.clone();
+                let path_for_err = path_root.clone();
+                drop(store);
+                let reopened = spawn_blocking!("filesystem_store_reopen_scan_dir", move || {
+                    std::fs::read_dir(&path_root)
+                })
+                .await
+                .err_tip(|| "Failed joining filesystem store reopen scan dir")?
+                .map_err(|err| {
+                    Error::from(err)
+                        .append(format!("Failed reopening {path_for_err} for cold scan"))
+                })?;
+                open_dir.read_dir = reopened;
+                continue;
+            }
             if store.test_hooks.consume_cold_scan_readdir_failure() {
                 return Err(make_err!(
                     Code::Internal,
@@ -2203,6 +2312,21 @@ async fn cold_scan_inner<Fe: FileEntry>(
             let mut ready_batch = Vec::with_capacity(parsed.len());
             let mut superseded_to_retire: Vec<Arc<Fe>> = Vec::new();
             for p in parsed {
+                store
+                    .test_hooks
+                    .note_cold_scan_observed(&p.key, p.generation.inner());
+                // A live upload already owns this on-disk generation. Do not
+                // insert a second Arc: `emplace_file`'s `insert_if` is the sole
+                // publisher of `(key, G)`, and `drop_scanned_if_superseded`
+                // must not later `ptr_eq` the scan's copy after `_live_emplace`
+                // drops. Dropping this parsed entry does not unref the file
+                // (`EncodedFilePath` only deletes `Temp` paths).
+                if store.is_live_emplaced(&p.key, p.generation.inner()) {
+                    store
+                        .test_hooks
+                        .note_cold_scan_skipped_live(&p.key, p.generation.inner());
+                    continue;
+                }
                 let secs =
                     seconds_since_anchor_from_atime(&p.file_name, p.atime, &store.anchor_time);
                 let (borrow_key, entry, entry_secs) = make_discovered_entry::<Fe>(
@@ -2256,6 +2380,11 @@ async fn cold_scan_inner<Fe: FileEntry>(
                         false,
                     )
                     .await;
+                store.test_hooks.cold_scan_after_insert.wait_if_held().await;
+                if store.shutdown_requested.load(Ordering::Acquire) {
+                    completed_all = false;
+                    break 'dirs;
+                }
                 for (borrow_key, entry, _) in sub {
                     let owned_key: StoreKey<'static> = borrow_key.clone().into();
                     store.drop_scanned_if_superseded(&owned_key, entry).await;
@@ -2891,6 +3020,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .remove(&key.borrow().into_owned());
     }
 
+    fn accept_published_generation(&self, key: &StoreKey<'_>, generation: u64) {
+        self.cold_scan_tracker.accept_generation(key, generation);
+    }
+
     fn forget_startup_removed(&self) {
         self.startup_removed.lock().clear();
     }
@@ -2905,14 +3038,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await;
     }
 
+    fn is_live_emplaced(&self, key: &StoreKey<'static>, generation: u64) -> bool {
+        self.live_emplaced
+            .lock()
+            .contains(&(key.clone(), generation))
+    }
+
     async fn drop_scanned_if_superseded(&self, key: &StoreKey<'static>, candidate: &Arc<Fe>) {
         let candidate_generation = candidate.generation().inner();
         // A live upload published this file; its own insert decides its fate.
-        if self
-            .live_emplaced
-            .lock()
-            .contains(&(key.clone(), candidate_generation))
-        {
+        if self.is_live_emplaced(key, candidate_generation) {
             return;
         }
         let superseded = self.cold_scan_tracker.superseded_generation(key);
@@ -3946,10 +4081,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     present.generation() < new.generation()
                 })
                 .await;
+            let published_generation = entry.generation().inner();
             if let Some(store) = weak_store.upgrade() {
                 store.note_mutation();
                 if inserted {
                     store.clear_startup_removed(&key);
+                    // Lower a racing remove() tombstone before `_live_emplace`
+                    // drops, so a scan chunk that runs after this upload
+                    // cannot retire the accepted file.
+                    store.accept_published_generation(&key, published_generation);
                 }
             }
             if !inserted {
@@ -3961,6 +4101,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     // The cold scan already indexed this published file.
                     if let Some(store) = weak_store.upgrade() {
                         store.clear_startup_removed(&key);
+                        store.accept_published_generation(&key, published_generation);
                     }
                 } else {
                     // A newer upload completed first. Retire our unindexed content
@@ -4101,14 +4242,10 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     self.block_size,
                     &self.shared_context,
                 );
-                self.evicting_map
-                    .insert_discovered_batch(
-                        [discovered],
-                        compare_discovered_generations,
-                        false,
-                        true,
-                    )
-                    .await;
+                // Unref directly instead of inserting into `evicting_map`:
+                // `evicting_map.remove()` evicts before popping, so inserting
+                // an unhydrated entry first can evict an unrelated live entry.
+                discovered.1.unref().await;
                 drop(claimed_slots);
                 self.hydration_batch_notify.notify_waiters();
             }
