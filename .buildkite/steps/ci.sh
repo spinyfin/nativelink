@@ -56,6 +56,7 @@ if [[ "$platform" == linux ]]; then
     //nativelink-scheduler:integration_tests/workload_completion_test_test
     //nativelink-scheduler:integration_tests/execution_active_count_test_test
     //nativelink-scheduler:integration_tests/simple_scheduler_state_manager_test_test
+    //nativelink-scheduler:integration_tests/spot_spillover_test_test
     //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
     //nativelink-service:integration_tests/ac_server_test_test
     //nativelink-service:integration_tests/ac_server_workload_metrics_test_test
@@ -68,6 +69,7 @@ if [[ "$platform" == linux ]]; then
     //nativelink-store:integration_tests/completeness_checking_store_test_test
     //nativelink-service:integration_tests/hub_cpu_default_test_test
     //nativelink-service:integration_tests/hub_store_lookups_test_test
+    //nativelink-service:integration_tests/spot_spillover_execution_test_test
     //nativelink-store:integration_tests/filesystem_store_startup_test_test
     //:nativelink_signal_test
   )
@@ -80,5 +82,9 @@ if [[ "$platform" == linux ]]; then
 else
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} \
     //:nativelink_test //:nativelink_signal_test \
+    //nativelink-config:integration_tests/json5_test_test \
+    //nativelink-scheduler:integration_tests/spot_spillover_test_test \
+    //nativelink-service:integration_tests/hub_cpu_default_test_test \
+    //nativelink-service:integration_tests/spot_spillover_execution_test_test \
     //nativelink-util:integration //nativelink-worker:integration
 fi

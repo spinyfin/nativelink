@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod utils {
     pub(crate) mod scheduler_utils;
 }
-
-use core::pin::Pin;
 
 use async_trait::async_trait;
 use futures::join;
@@ -32,18 +33,21 @@ use nativelink_scheduler::cache_lookup_scheduler::CacheLookupScheduler;
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_util::action_messages::{
-    ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
+    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
 };
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
+use nativelink_util::platform_properties::{
+    OS_FAMILY_LINUX, OS_FAMILY_PROPERTY, SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE,
+};
 use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use pretty_assertions::assert_eq;
 use prost::Message;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::{self};
 use tokio_stream::StreamExt;
 use utils::scheduler_utils::{TokioWatchActionStateResult, make_base_action_info};
@@ -109,6 +113,143 @@ impl StoreDriver for AlwaysErrStore {
 }
 
 default_health_status_indicator!(AlwaysErrStore);
+
+/// AC store whose `get_part` waits until `release` so two `add_action` calls
+/// can share one in-flight cache lookup.
+#[derive(Debug, MetricsComponent)]
+struct GatedAcStore {
+    open: AtomicBool,
+    waiters: AtomicUsize,
+    gate: Notify,
+}
+
+impl GatedAcStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: AtomicBool::new(false),
+            waiters: AtomicUsize::new(0),
+            gate: Notify::new(),
+        })
+    }
+
+    fn waiter_count(&self) -> usize {
+        self.waiters.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+        self.gate.notify_waiters();
+    }
+
+    async fn wait_closed(&self) {
+        if self.open.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.gate.notified();
+        if self.open.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[async_trait]
+impl StoreDriver for GatedAcStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        _keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        results.fill(None);
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _reader: DropCloserReadHalf,
+        _size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        Err(make_err!(
+            Code::Unimplemented,
+            "gated AC store is read-only"
+        ))
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _writer: &mut DropCloserWriteHalf,
+        _offset: u64,
+        _length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        self.wait_closed().await;
+        Err(make_err!(Code::NotFound, "gated AC miss"))
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(
+        self: Arc<Self>,
+        _callback: Arc<dyn RemoveItemCallback>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(GatedAcStore);
+
+fn queued_watch(
+    client_operation_id: OperationId,
+    action_info: &ActionInfo,
+) -> (
+    watch::Sender<Arc<ActionState>>,
+    watch::Receiver<Arc<ActionState>>,
+) {
+    watch::channel(Arc::new(ActionState {
+        client_operation_id,
+        stage: ActionStage::Queued,
+        action_digest: action_info.unique_qualifier.digest(),
+        last_transition_timestamp: SystemTime::now(),
+    }))
+}
+
+fn with_platform_properties(
+    mut action_info: Arc<ActionInfo>,
+    properties: HashMap<String, String>,
+) -> Arc<ActionInfo> {
+    Arc::make_mut(&mut action_info).platform_properties = properties;
+    action_info
+}
+
+fn linux_spot_eligible_props() -> HashMap<String, String> {
+    HashMap::from([
+        (OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string()),
+        (
+            SPOT_ELIGIBLE_PROPERTY.to_string(),
+            SPOT_ELIGIBLE_VALUE.to_string(),
+        ),
+    ])
+}
+
+fn linux_ineligible_props() -> HashMap<String, String> {
+    HashMap::from([(OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string())])
+}
 
 struct TestContext {
     mock_scheduler: Arc<MockActionScheduler>,
@@ -252,4 +393,113 @@ async fn find_by_client_operation_id_call_passed() -> Result<(), Error> {
         actual_filter
     );
     Ok(())
+}
+
+/// Two cacheable Execute requests that share a digest while the AC lookup is
+/// still pending must each be forwarded with their own `ActionInfo`, so an
+/// ineligible joiner cannot inherit the first request's Spot eligibility.
+async fn inflight_cache_miss_forwards_each_client_action_info(
+    eligible_first: bool,
+) -> Result<(), Error> {
+    let mock_scheduler = Arc::new(MockActionScheduler::new());
+    let gated = GatedAcStore::new();
+    let cache_scheduler =
+        CacheLookupScheduler::new(Store::new(gated.clone()), mock_scheduler.clone())?;
+    let digest = DigestInfo::new([11; 32], 123);
+    let eligible = with_platform_properties(
+        make_base_action_info(UNIX_EPOCH, digest),
+        linux_spot_eligible_props(),
+    );
+    let ineligible = with_platform_properties(
+        make_base_action_info(UNIX_EPOCH, digest),
+        linux_ineligible_props(),
+    );
+    let (first_info, second_info, first_id, second_id) = if eligible_first {
+        (
+            eligible.clone(),
+            ineligible.clone(),
+            OperationId::from("first"),
+            OperationId::from("second"),
+        )
+    } else {
+        (
+            ineligible.clone(),
+            eligible.clone(),
+            OperationId::from("first"),
+            OperationId::from("second"),
+        )
+    };
+
+    let add_first = cache_scheduler.add_action(first_id.clone(), first_info.clone());
+    tokio::pin!(add_first);
+    let started = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut add_first => {
+                drop(result);
+                panic!("first add_action returned before the gated AC lookup waited");
+            }
+            () = tokio::task::yield_now() => {
+                if gated.waiter_count() > 0 {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "first cache lookup must reach the gated AC store"
+                );
+            }
+        }
+    }
+    let add_second = cache_scheduler.add_action(second_id.clone(), second_info.clone());
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        gated.waiter_count(),
+        1,
+        "second request must join the in-flight cache lookup"
+    );
+    gated.release();
+
+    let (tx_first, rx_first) = queued_watch(first_id.clone(), first_info.as_ref());
+    let (tx_second, rx_second) = queued_watch(second_id.clone(), second_info.as_ref());
+    let (first_result, second_result, forwarded_first, forwarded_second) = join!(
+        add_first,
+        add_second,
+        mock_scheduler.expect_add_action(Ok(Box::new(TokioWatchActionStateResult::new(
+            first_id.clone(),
+            first_info.clone(),
+            rx_first,
+        )))),
+        mock_scheduler.expect_add_action(Ok(Box::new(TokioWatchActionStateResult::new(
+            second_id.clone(),
+            second_info.clone(),
+            rx_second,
+        )))),
+    );
+    drop((tx_first, tx_second));
+    first_result.expect("first add_action");
+    second_result.expect("second add_action");
+    assert_eq!(forwarded_first.0, first_id);
+    assert_eq!(
+        forwarded_first.1.platform_properties,
+        first_info.platform_properties
+    );
+    assert_eq!(forwarded_second.0, second_id);
+    assert_eq!(
+        forwarded_second.1.platform_properties,
+        second_info.platform_properties
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn inflight_merge_forwards_each_action_info_eligible_first() -> Result<(), Error> {
+    inflight_cache_miss_forwards_each_client_action_info(true).await
+}
+
+#[nativelink_test]
+async fn inflight_merge_forwards_each_action_info_ineligible_first() -> Result<(), Error> {
+    inflight_cache_miss_forwards_each_client_action_info(false).await
 }

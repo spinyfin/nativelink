@@ -29,6 +29,7 @@ use redis::aio::ConnectionManager;
 use tokio::sync::{Notify, mpsc};
 use tracing::warn;
 
+use crate::api_worker_scheduler::validate_spot_spillover_spec;
 use crate::cache_lookup_scheduler::CacheLookupScheduler;
 use crate::grpc_scheduler::GrpcScheduler;
 use crate::historical_resource_scheduler::{HistoricalResourceScheduler, replica_id, snapshot_key};
@@ -253,6 +254,12 @@ async fn simple_scheduler_factory(
             tripwire.failure_percent,
             tripwire.max_drained_percent
         ));
+    }
+    if let Some(spot_spillover) = &spec.spot_spillover {
+        validate_spot_spillover_spec(
+            spot_spillover,
+            spec.supported_platform_properties.as_ref(),
+        )?;
     }
     match spec
         .experimental_backend

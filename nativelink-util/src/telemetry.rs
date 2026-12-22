@@ -17,12 +17,9 @@ use std::collections::HashMap;
 use std::env;
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD_NO_PAD;
 use ginepro::LoadBalancedChannel;
 use hyper::http::Response;
 use nativelink_error::{Code, Error, ResultExt, make_err};
-use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::{KeyValue, global};
@@ -37,7 +34,6 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
-use prost::Message;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 use tracing::debug;
 use tracing::metadata::LevelFilter;
@@ -49,7 +45,10 @@ use tracing_subscriber::{EnvFilter, Layer, Registry, fmt, registry};
 use uuid::Uuid;
 
 use crate::metrics::record_rpc_served;
-use crate::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+use crate::origin_event::{
+    BAZEL_REQUESTMETADATA_HEADER, context_with_trusted_request_metadata,
+    decode_base64_padded_or_unpadded, decode_request_metadata_base64,
+};
 
 /// The OTLP "service.name" field for all nativelink services.
 const NATIVELINK_SERVICE_NAME: &str = "nativelink";
@@ -468,10 +467,6 @@ fn with_transport<B: WithTonicConfig>(
         None => builder,
     })
 }
-/// This is the header that bazel sends when using the `--remote_header` flag.
-/// TODO(palfrey): Bazel supports other headers, and we should optimize their usage.
-const BAZEL_REQUESTMETADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
-
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use url::Url;
@@ -574,17 +569,22 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
 
         let mut cx = parent_cx.with_span(span);
 
-        if let Some(bazel_header) = req.headers().get(BAZEL_REQUESTMETADATA_HEADER)
-            && let Ok(decoded) = BASE64_STANDARD_NO_PAD.decode(bazel_header.as_bytes())
-            && let Ok(metadata) = RequestMetadata::decode(decoded.as_slice())
-        {
-            let metadata_str = format!("{metadata:?}");
-            debug!("Baggage Bazel request metadata: {metadata_str}");
-            cx = cx.with_baggage(vec![
-                KeyValue::new(BAZEL_METADATA_KEY, request_metadata_to_baggage(&metadata)),
-                KeyValue::new(ENDUSER_ID, identity),
-            ]);
+        // Inbound W3C baggage may carry a caller-forged `bazel.metadata`
+        // key. Strip it, then set the key only from the authoritative
+        // `requestmetadata-bin` header.
+        let trusted_metadata = req
+            .headers()
+            .get(BAZEL_REQUESTMETADATA_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| decode_request_metadata_base64(value).ok());
+        if let Some(metadata) = &trusted_metadata {
+            debug!("Baggage Bazel request metadata: {metadata:?}");
         }
+        // Rebuild baggage once. `with_baggage` replaces the whole bag, so a
+        // follow-up call that only sets `enduser.id` would drop the trusted
+        // `bazel.metadata` just inserted. Identity is already in `parent_cx`
+        // (extracted from W3C baggage) and is copied by the rewrite.
+        cx = context_with_trusted_request_metadata(cx, trusted_metadata.as_ref());
 
         let cx = cx.with_value(client_headers);
         // Rate, errors and latency for every gRPC service, taken here because
@@ -672,7 +672,7 @@ pub fn forward_client_headers<T>(request: &mut tonic::Request<T>, names: &[Strin
                 tonic::metadata::MetadataKey::<tonic::metadata::Binary>::from_bytes(
                     name.as_bytes(),
                 ),
-                BASE64_STANDARD_NO_PAD.decode(value.trim_end_matches('=')),
+                decode_base64_padded_or_unpadded(value),
             ) {
                 request
                     .metadata_mut()

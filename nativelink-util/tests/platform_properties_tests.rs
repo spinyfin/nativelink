@@ -15,7 +15,12 @@
 use std::collections::HashMap;
 
 use nativelink_macro::nativelink_test;
-use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::platform_properties::{
+    LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX, OS_FAMILY_PROPERTY, PlatformProperties,
+    PlatformPropertyValue, SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE,
+    action_has_canonical_spot_eligibility, joined_spot_admission_conflicts_with_executing,
+    restrict_joined_spot_admission,
+};
 
 #[test]
 fn ignore_property_value_match_all() {
@@ -88,5 +93,64 @@ fn minimum_property_logs_error() {
 
     assert!(logs_contain(
         "Property mismatch on worker property foo. Minimum(0) < Minimum(1)"
+    ));
+}
+
+fn linux_test_props() -> HashMap<String, String> {
+    HashMap::from([
+        (OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string()),
+        (
+            SPOT_ELIGIBLE_PROPERTY.to_string(),
+            SPOT_ELIGIBLE_VALUE.to_string(),
+        ),
+    ])
+}
+
+fn linux_compile_props() -> HashMap<String, String> {
+    HashMap::from([
+        (OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string()),
+        (
+            LOCAL_ONLY_PROPERTY.to_string(),
+            LOCAL_ONLY_VALUE.to_string(),
+        ),
+    ])
+}
+
+#[test]
+fn restrict_joined_spot_admission_downgrades_when_ineligible_joins() {
+    let merged = restrict_joined_spot_admission(&linux_test_props(), &linux_compile_props());
+    assert!(!action_has_canonical_spot_eligibility(&merged));
+    assert_eq!(
+        merged.get(LOCAL_ONLY_PROPERTY).map(String::as_str),
+        Some(LOCAL_ONLY_VALUE)
+    );
+}
+
+#[test]
+fn restrict_joined_spot_admission_keeps_existing_restriction_when_eligible_joins() {
+    let merged = restrict_joined_spot_admission(&linux_compile_props(), &linux_test_props());
+    assert!(!action_has_canonical_spot_eligibility(&merged));
+    assert_eq!(
+        merged.get(LOCAL_ONLY_PROPERTY).map(String::as_str),
+        Some(LOCAL_ONLY_VALUE)
+    );
+}
+
+#[test]
+fn ineligible_join_conflicts_only_when_existing_is_executing_on_spot() {
+    assert!(joined_spot_admission_conflicts_with_executing(
+        &linux_test_props(),
+        true,
+        &linux_compile_props(),
+    ));
+    assert!(!joined_spot_admission_conflicts_with_executing(
+        &linux_test_props(),
+        false,
+        &linux_compile_props(),
+    ));
+    assert!(!joined_spot_admission_conflicts_with_executing(
+        &linux_compile_props(),
+        true,
+        &linux_test_props(),
     ));
 }

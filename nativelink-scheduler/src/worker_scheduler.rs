@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use nativelink_error::Error;
+use nativelink_error::{Error, make_input_err};
 use nativelink_metric::RootMetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, WorkerLoad,
@@ -38,6 +38,11 @@ pub struct WorkerSummary {
     pub max_inflight_tasks: u64,
     pub is_paused: bool,
     pub is_draining: bool,
+    /// True when this Spot worker's host is held in quarantine (blocks ordinary
+    /// spillover until released, admitting only exact host-pinned eligible
+    /// Linux test probes).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub is_quarantined: bool,
     /// Seconds since the epoch of the worker's last message.
     pub last_update_timestamp: u64,
     /// What the worker registered with.
@@ -151,6 +156,35 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
 
     /// Sets if the worker is draining or not.
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error>;
+
+    /// Enables or disables Spot test spillover at runtime without restarting
+    /// the scheduler. When disabled, Spot workers are excluded from matching.
+    async fn set_spot_spillover_enabled(&self, _enabled: bool) -> Result<(), Error> {
+        Err(make_input_err!(
+            "spot_spillover is not supported by this worker scheduler"
+        ))
+    }
+
+    /// Whether Spot test spillover is currently enabled on this scheduler.
+    async fn spot_spillover_enabled(&self) -> bool {
+        false
+    }
+
+    /// Quarantines or releases an explicitly configured Spot `worker-host`.
+    async fn set_spot_worker_quarantine(
+        &self,
+        _worker_host: &str,
+        _is_quarantined: bool,
+    ) -> Result<(), Error> {
+        Err(make_input_err!(
+            "spot_spillover is not supported by this worker scheduler"
+        ))
+    }
+
+    /// Whether the given Spot `worker-host` is currently quarantined.
+    async fn is_spot_worker_quarantined(&self, _worker_host: &str) -> bool {
+        false
+    }
 
     /// Every connected worker as the scheduler sees it right now, for the
     /// admin API: what it advertised, what it has left, what it runs.

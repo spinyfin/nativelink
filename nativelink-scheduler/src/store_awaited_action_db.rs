@@ -44,7 +44,7 @@ use tracing::{error, warn};
 
 use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    PeerScheduler, SortedAwaitedAction, SortedAwaitedActionState,
+    PeerScheduler, SortedAwaitedAction, SortedAwaitedActionState, SpotJoinReconciliation,
 };
 use crate::worker_registry::{ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLiveness};
 
@@ -1167,7 +1167,7 @@ where
     ) -> Result<Self::Subscriber, Error> {
         loop {
             // Check to see if the action is already known and subscribe if it is.
-            let mut awaited_action = self
+            let mut awaited_action = match self
                 .try_subscribe(
                     &client_operation_id,
                     &action_info.unique_qualifier,
@@ -1176,7 +1176,28 @@ where
                 )
                 .await
                 .err_tip(|| "In RedisAwaitedActionDb::add_action")?
-                .unwrap_or_else(|| {
+            {
+                Some(mut existing) => match existing.reconcile_spot_join(&action_info) {
+                    SpotJoinReconciliation::Incompatible => {
+                        tracing::debug!(
+                            "Refusing Spot join for ineligible action {:?} operation {client_operation_id}",
+                            action_info.digest()
+                        );
+                        AwaitedAction::new(
+                            (self.operation_id_creator)(),
+                            AwaitedAction::uncacheable_join_action(&action_info),
+                            (self.now_fn)().now(),
+                        )
+                    }
+                    SpotJoinReconciliation::Unchanged | SpotJoinReconciliation::Restricted => {
+                        tracing::debug!(
+                            "Subscribing to existing action {:?} for operation {client_operation_id}",
+                            action_info.digest()
+                        );
+                        existing
+                    }
+                },
+                None => {
                     tracing::debug!(
                         "Creating new action {:?} for operation {client_operation_id}",
                         action_info.digest()
@@ -1186,7 +1207,8 @@ where
                         action_info.clone(),
                         (self.now_fn)().now(),
                     )
-                });
+                }
+            };
 
             debug_assert!(
                 !awaited_action.state().stage.is_finished(),

@@ -83,10 +83,12 @@ rust_test_suite(
         "tests/hub_cpu_default_test.rs",
         "tests/hub_store_lookups_test.rs",
         "tests/push_server_test.rs",
+        "tests/spot_spillover_execution_test.rs",
         "tests/wire_compression_test.rs",
         "tests/worker_api_server_test.rs",
     ],
     compile_data = glob(["tests/data/**"]) + [
+        "//nativelink-config:examples/linux_test_spot_spillover.json5",
         "//nativelink-util:tests/data/SekienAkashita.jpg",
         "//nativelink-util:tests/metrics_recorder.rs",
     ],

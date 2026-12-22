@@ -8,6 +8,10 @@ load(
     "rust_test_suite",
 )
 
+exports_files([
+    "examples/linux_test_spot_spillover.json5",
+])
+
 # Source list shared by the default library and its `dev-schema` variant.
 _CONFIG_SRCS = [
     "src/backcompat.rs",

@@ -21,6 +21,8 @@ use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, event, request_event, response_event, stream_event,
 };
+use opentelemetry::Context;
+use opentelemetry::baggage::{Baggage, BaggageExt};
 use prost::Message;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,7 +30,35 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 static NODE_ID: OnceLock<[u8; 6]> = OnceLock::new();
 
 /// Custom OpenTelemetry baggage key used to carry Bazel `RequestMetadata`.
+/// Callers must not supply this key; it is derived only from the decoded
+/// `build.bazel.remote.execution.v2.requestmetadata-bin` header.
 pub const BAZEL_METADATA_KEY: &str = "bazel.metadata";
+
+/// Bazel gRPC / HTTP header carrying a base64-encoded `RequestMetadata`
+/// protobuf. The `-bin` suffix is the gRPC wire name; tonic's binary
+/// metadata API already base64-decodes it to protobuf bytes, while the
+/// HTTP layer still sees the base64 text.
+pub const BAZEL_REQUESTMETADATA_HEADER: &str =
+    "build.bazel.remote.execution.v2.requestmetadata-bin";
+
+/// Decode standard base64 that may be padded or unpadded.
+pub fn decode_base64_padded_or_unpadded(value: &str) -> Result<Vec<u8>, Error> {
+    BASE64_STANDARD_NO_PAD
+        .decode(value.trim().trim_end_matches('=').as_bytes())
+        .map_err(Error::from)
+}
+
+/// Decode Bazel `RequestMetadata` from a base64 header value, accepting both
+/// standard padded and unpadded encodings.
+pub fn decode_request_metadata_base64(value: &str) -> Result<RequestMetadata, Error> {
+    let decoded = decode_base64_padded_or_unpadded(value)?;
+    decode_request_metadata_proto(&decoded)
+}
+
+/// Decode Bazel `RequestMetadata` from protobuf bytes (tonic `-bin` values).
+pub fn decode_request_metadata_proto(bytes: &[u8]) -> Result<RequestMetadata, Error> {
+    RequestMetadata::decode(bytes).map_err(Error::from)
+}
 
 #[must_use]
 pub fn request_metadata_to_baggage(metadata: &RequestMetadata) -> String {
@@ -36,10 +66,29 @@ pub fn request_metadata_to_baggage(metadata: &RequestMetadata) -> String {
 }
 
 pub fn request_metadata_from_baggage(value: &str) -> Result<RequestMetadata, Error> {
-    let decoded = BASE64_STANDARD_NO_PAD
-        .decode(value.as_bytes())
-        .map_err(Error::from)?;
-    RequestMetadata::decode(&*decoded).map_err(Error::from)
+    decode_request_metadata_base64(value)
+}
+
+/// Rebuild `cx`'s baggage without any inbound `bazel.metadata` key, then
+/// optionally insert metadata decoded from `requestmetadata-bin`.
+/// Inbound OTel baggage must never be the source of Spot eligibility.
+#[must_use]
+pub fn context_with_trusted_request_metadata(
+    cx: Context,
+    metadata: Option<&RequestMetadata>,
+) -> Context {
+    let mut baggage = Baggage::default();
+    for (key, (value, metadata)) in cx.baggage() {
+        if key.as_str() != BAZEL_METADATA_KEY {
+            baggage.insert_with_metadata(key.clone(), value.clone(), metadata.clone());
+        }
+    }
+    if let Some(metadata) = metadata {
+        baggage.insert(BAZEL_METADATA_KEY, request_metadata_to_baggage(metadata));
+    }
+    // `BaggageExt` stores a private wrapper; `Context::with_value(Baggage)`
+    // would leave the inbound baggage in place.
+    cx.with_baggage(baggage)
 }
 
 /// Returns a unique ID for the given event.

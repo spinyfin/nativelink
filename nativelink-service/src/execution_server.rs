@@ -29,7 +29,8 @@ use nativelink_proto::build::bazel::remote::execution::v2::execution_server::{
     Execution, ExecutionServer as Server,
 };
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    Action, Command, ExecuteRequest, WaitExecutionRequest,
+    Action, Command, ExecuteRequest, RequestMetadata, WaitExecutionRequest,
+    platform::Property as ProtoProperty,
 };
 use nativelink_proto::google::longrunning::operations_server::{Operations, OperationsServer};
 use nativelink_proto::google::longrunning::{
@@ -51,7 +52,15 @@ use nativelink_util::common::{self, DigestInfo};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream_heartbeat};
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
-use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
+use nativelink_util::origin_event::{
+    BAZEL_METADATA_KEY, BAZEL_REQUESTMETADATA_HEADER, context_with_trusted_request_metadata,
+    decode_request_metadata_proto, request_metadata_from_baggage,
+};
+use nativelink_util::platform_properties::{
+    BAZEL_TEST_RUNNER_MNEMONIC, LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX,
+    OS_FAMILY_PROPERTY, SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE, WORKER_HOST_PROPERTY,
+    WORKER_TIER_PROPERTY,
+};
 use nativelink_util::spawn;
 use nativelink_util::store_trait::{Store, StoreLike};
 use nativelink_util::task::JoinHandleDropGuard;
@@ -253,15 +262,90 @@ impl fmt::Debug for InstanceInfo {
     }
 }
 
+/// Sanitizes caller-supplied platform properties and derives scheduler-only
+/// Spot eligibility (`spot_eligible=1`) strictly when Bazel `RequestMetadata`
+/// reports `action_mnemonic == "TestRunner"` and `OSFamily == "linux"`.
+///
+/// Caller-supplied `spot_eligible` is unconditionally stripped. Caller
+/// `local_only=1` and `worker_tier` pins are preserved for local pinning while
+/// disqualifying Spot eligibility; non-`"1"` `local_only` values or conflicting
+/// duplicate routing properties are rejected from Spot eligibility so callers
+/// cannot forge overrides to bypass isolation.
+fn build_sanitized_platform_properties(
+    raw_properties: Vec<ProtoProperty>,
+    request_metadata: Option<&RequestMetadata>,
+) -> HashMap<String, String> {
+    let mut platform_properties = HashMap::with_capacity(raw_properties.len());
+    let mut disqualified_from_spot = false;
+    let mut saw_local_only_pin = false;
+
+    for property in raw_properties {
+        if property.name.eq_ignore_ascii_case(SPOT_ELIGIBLE_PROPERTY) {
+            continue;
+        }
+        if property.name == LOCAL_ONLY_PROPERTY {
+            disqualified_from_spot = true;
+            if property.value == LOCAL_ONLY_VALUE {
+                saw_local_only_pin = true;
+            }
+            continue;
+        }
+        if property.name.eq_ignore_ascii_case(LOCAL_ONLY_PROPERTY) {
+            disqualified_from_spot = true;
+            continue;
+        }
+        if property.name.eq_ignore_ascii_case(WORKER_TIER_PROPERTY) {
+            disqualified_from_spot = true;
+        }
+        if matches!(
+            property.name.as_str(),
+            OS_FAMILY_PROPERTY | WORKER_HOST_PROPERTY | WORKER_TIER_PROPERTY
+        ) && platform_properties
+            .get(&property.name)
+            .is_some_and(|existing| existing != &property.value)
+        {
+            disqualified_from_spot = true;
+        }
+        platform_properties.insert(property.name, property.value);
+    }
+
+    if saw_local_only_pin {
+        platform_properties.insert(
+            LOCAL_ONLY_PROPERTY.to_string(),
+            LOCAL_ONLY_VALUE.to_string(),
+        );
+    }
+
+    let is_linux = platform_properties
+        .get(OS_FAMILY_PROPERTY)
+        .is_some_and(|os| os == OS_FAMILY_LINUX);
+    let is_test_runner = request_metadata
+        .is_some_and(|metadata| metadata.action_mnemonic == BAZEL_TEST_RUNNER_MNEMONIC);
+
+    if !disqualified_from_spot && is_linux && is_test_runner {
+        platform_properties.insert(
+            SPOT_ELIGIBLE_PROPERTY.to_string(),
+            SPOT_ELIGIBLE_VALUE.to_string(),
+        );
+    }
+
+    platform_properties
+}
+
 impl InstanceInfo {
+    fn request_metadata() -> Option<RequestMetadata> {
+        let context = Context::current();
+        let baggage = context.baggage();
+        request_metadata_from_baggage(baggage.get(BAZEL_METADATA_KEY)?.as_str()).ok()
+    }
+
     fn execution_scope(&self) -> Option<String> {
         if !self.buck2_invocation_isolation {
             return None;
         }
+        let metadata = Self::request_metadata()?;
         let context = Context::current();
         let baggage = context.baggage();
-        let metadata =
-            request_metadata_from_baggage(baggage.get(BAZEL_METADATA_KEY)?.as_str()).ok()?;
         if metadata.tool_invocation_id.is_empty()
             || !metadata
                 .tool_details
@@ -291,6 +375,7 @@ impl InstanceInfo {
         priority: i32,
         skip_cache_lookup: bool,
         digest_function: DigestHasherFunc,
+        request_metadata: Option<&RequestMetadata>,
     ) -> Result<ActionInfo, Error> {
         let command_digest = DigestInfo::try_from(
             action
@@ -308,23 +393,20 @@ impl InstanceInfo {
         )?;
         let timeout = action_timeout(action.timeout)?;
 
-        let mut platform_properties = HashMap::new();
-        if let Some(platform) = action.platform {
-            for property in platform.properties {
-                platform_properties.insert(property.name, property.value);
+        let raw_properties = match action.platform {
+            Some(platform) if !platform.properties.is_empty() => platform.properties,
+            _ => {
+                // Goma puts the properties in the Command.
+                let command =
+                    get_and_decode_digest::<Command>(&self.cas_store, command_digest.into())
+                        .await?;
+                command
+                    .platform
+                    .map_or_else(Vec::new, |platform| platform.properties)
             }
-        }
-
-        // Goma puts the properties in the Command.
-        if platform_properties.is_empty() {
-            let command =
-                get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
-            if let Some(platform) = command.platform {
-                for property in platform.properties {
-                    platform_properties.insert(property.name, property.value);
-                }
-            }
-        }
+        };
+        let platform_properties =
+            build_sanitized_platform_properties(raw_properties, request_metadata);
 
         let action_key = ActionUniqueKey {
             execution_scope: self.execution_scope(),
@@ -636,6 +718,7 @@ impl ExecutionServer {
     async fn inner_execute(
         &self,
         request: ExecuteRequest,
+        request_metadata: Option<RequestMetadata>,
     ) -> Result<ExecuteOutcome<impl Stream<Item = Result<Operation, Status>> + Send + use<>>, Error>
     {
         let instance_name = request.instance_name;
@@ -740,6 +823,7 @@ impl ExecutionServer {
                     .digest_function
                     .try_into()
                     .err_tip(|| "Could not convert digest function in inner_execute()")?,
+                request_metadata.as_ref(),
             )
             .await?;
 
@@ -822,16 +906,29 @@ impl Execution for ExecutionServer {
         &self,
         grpc_request: Request<ExecuteRequest>,
     ) -> Result<Response<ExecuteStream>, Status> {
+        let mut ctx = make_ctx_for_hash_func(grpc_request.get_ref().digest_function)
+            .err_tip(|| "In ExecutionServer::execute")?;
+        let request_metadata = grpc_request
+            .metadata()
+            .get_bin(BAZEL_REQUESTMETADATA_HEADER)
+            .and_then(|raw| raw.to_bytes().ok())
+            .and_then(|bytes| match decode_request_metadata_proto(&bytes) {
+                Ok(metadata) => Some(metadata),
+                Err(_) => {
+                    debug!("Ignoring malformed RequestMetadata header on Execute");
+                    None
+                }
+            });
+        // Eligibility is derived only from the decoded header. Strip any
+        // inbound `bazel.metadata` baggage (including values extracted from
+        // HTTP `baggage` by OtlpLayer) and replace it with the header.
+        ctx = context_with_trusted_request_metadata(ctx, request_metadata.as_ref());
         let request = grpc_request.into_inner();
 
-        let digest_function = request.digest_function;
         let result = self
-            .inner_execute(request)
+            .inner_execute(request, request_metadata)
             .instrument(error_span!("execution_server_execute"))
-            .with_context(
-                make_ctx_for_hash_func(digest_function)
-                    .err_tip(|| "In ExecutionServer::execute")?,
-            )
+            .with_context(ctx)
             .await
             .err_tip(|| "Failed on execute() command")?;
 

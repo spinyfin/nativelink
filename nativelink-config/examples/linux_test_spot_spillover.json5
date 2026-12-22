@@ -1,0 +1,200 @@
+// Example NativeLink hub + worker configuration for opt-in Linux test-only
+// spillover onto Azure Spot workers when static local capacity is full.
+//
+// Shared isolation contract between hub and workers:
+//
+// 1. Scheduler-derived eligibility only:
+//    ExecutionServer::build_action_info strips any caller-supplied
+//    `spot_eligible` (and any non-"1" `local_only` override) and sets
+//    `spot_eligible = "1"` strictly when Bazel RequestMetadata reports
+//    `action_mnemonic == "TestRunner"` and the action carries `OSFamily=linux`
+//    with no `local_only` or `worker_tier` pin. Action digests, Action Cache
+//    keys, and in-flight deduplication keys are unchanged.
+//
+// 2. Worker properties:
+//    - Static local workers (Linux and macOS) advertise:
+//        worker_tier: "local"
+//        local_only: "1"
+//        worker-host: "<static-host-name>"
+//    - Azure Spot workers advertise:
+//        worker_tier: "spot"
+//        OSFamily: "linux"
+//        worker-host: "az-spot-1" (or "az-spot-2")
+//      and MUST omit `local_only`.
+//    - Prefix matching on worker IDs or hostnames is never used. Ambiguous
+//      Spot registrations (missing `worker_tier`, unlisted `worker-host`,
+//      Spot worker declaring `local_only` or non-Linux `OSFamily`, or a local
+//      worker using a host listed in `spot_hosts`) are rejected fail-closed.
+//
+// 3. Enabling and disabling spillover in consumer config without losing
+//    isolation:
+//    - Safe default / config-time switch:
+//      Set `spot_spillover.enabled: false` (or bind it to an environment
+//      variable such as `"${NL_SPOT_SPILLOVER_ENABLED}"` set to `"false"` or
+//      `"true"` in the service EnvironmentFile). Even while `enabled` is
+//      `false`, Spot workers may connect for inspection, `local_only: "exact"`
+//      remains active, and Spot workers receive zero actions.
+//    - Live runtime off switch (no hub restart):
+//      POST http://127.0.0.1:50063/admin/scheduler/MAIN_SCHEDULER/set_spot_spillover/0
+//      immediately excludes all Spot workers from new dispatches; `/1`
+//      re-enables spillover for eligible Linux TestRunner overflow.
+//    - Quarantine and exact host-pinned test probe:
+//      With `quarantine_on_connect: true` (or `quarantined_hosts`), each newly
+//      connected Spot host blocks ordinary spillover until probed by an
+//      eligible Linux TestRunner carrying exact `worker-host=az-spot-1` and
+//      explicitly released via:
+//      POST http://127.0.0.1:50063/admin/scheduler/MAIN_SCHEDULER/set_spot_quarantine/az-spot-1/0
+{
+  stores: [
+    {
+      name: "CAS_MAIN_STORE",
+      filesystem: {
+        content_path: "/tmp/nativelink/spot-spillover-example/cas-content",
+        temp_path: "/tmp/nativelink/spot-spillover-example/cas-tmp",
+        eviction_policy: { max_bytes: 10000000000 },
+      },
+    },
+    {
+      name: "AC_MAIN_STORE",
+      completeness_checking: {
+        backend: {
+          filesystem: {
+            content_path: "/tmp/nativelink/spot-spillover-example/ac-content",
+            temp_path: "/tmp/nativelink/spot-spillover-example/ac-tmp",
+            eviction_policy: { max_bytes: 1000000000 },
+          },
+        },
+        cas_store: { ref_store: { name: "CAS_MAIN_STORE" } },
+      },
+    },
+    {
+      name: "WORKER_FAST_SLOW_STORE",
+      fast_slow: {
+        fast: {
+          filesystem: {
+            content_path: "/tmp/nativelink/spot-spillover-example/worker-fast-content",
+            temp_path: "/tmp/nativelink/spot-spillover-example/worker-fast-tmp",
+            eviction_policy: { max_bytes: 5000000000 },
+          },
+        },
+        slow: { ref_store: { name: "CAS_MAIN_STORE" } },
+      },
+    },
+  ],
+  schedulers: [
+    {
+      name: "MAIN_SCHEDULER",
+      property_modifier: {
+        modifications: [
+          { replace: { name: "OSFamily", new_name: "requested-OSFamily" } },
+          { add: { name: "OSFamily", value: "macos" } },
+          { replace: { name: "requested-OSFamily", new_name: "OSFamily" } },
+          { replace: { name: "cpu_count", new_name: "requested-cpu_count" } },
+          { add: { name: "cpu_count", value: "1" } },
+          { replace: { name: "requested-cpu_count", new_name: "cpu_count" } },
+        ],
+        scheduler: {
+          simple: {
+            supported_platform_properties: {
+              cpu_count: "minimum",
+              OSFamily: "exact",
+              local_only: "exact",
+              worker_tier: "exact",
+              "worker-host": "exact",
+              "container-image": "priority",
+            },
+            allocation_strategy: "least_recently_used",
+            worker_timeout_s: 30,
+            max_job_retries: 3,
+            max_worker_loss_retries: 6,
+            unsatisfiable_action_timeout_s: 300,
+            // Off by default (`enabled: false`). In production consumer config,
+            // bind `enabled: "${NL_SPOT_SPILLOVER_ENABLED}"` or toggle via the
+            // loopback admin endpoint `/admin/scheduler/MAIN_SCHEDULER/set_spot_spillover/{0|1}`.
+            spot_spillover: {
+              enabled: false,
+              spot_hosts: ["az-spot-1", "az-spot-2"],
+              quarantine_on_connect: true,
+            },
+          },
+        },
+      },
+    },
+  ],
+  workers: [
+    {
+      local: {
+        name: "linux_static_local_1",
+        worker_api_endpoint: { uri: "grpc://127.0.0.1:50062" },
+        cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
+        upload_action_result: { ac_store: "AC_MAIN_STORE" },
+        work_directory: "/tmp/nativelink/spot-spillover-example/work-local-1",
+        max_inflight_tasks: 8,
+        platform_properties: {
+          cpu_count: { values: ["8"] },
+          OSFamily: { values: ["linux"] },
+          worker_tier: { values: ["local"] },
+          local_only: { values: ["1"] },
+          "worker-host": { values: ["linux-local-1"] },
+        },
+      },
+    },
+    {
+      local: {
+        name: "azure_spot_linux_1",
+        worker_api_endpoint: { uri: "grpc://127.0.0.1:50062" },
+        cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
+        upload_action_result: { ac_store: "AC_MAIN_STORE" },
+        work_directory: "/tmp/nativelink/spot-spillover-example/work-az-spot-1",
+        max_inflight_tasks: 16,
+        platform_properties: {
+          cpu_count: { values: ["16"] },
+          OSFamily: { values: ["linux"] },
+          worker_tier: { values: ["spot"] },
+          "worker-host": { values: ["az-spot-1"] },
+        },
+      },
+    },
+    {
+      local: {
+        name: "azure_spot_linux_2",
+        worker_api_endpoint: { uri: "grpc://127.0.0.1:50062" },
+        cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
+        upload_action_result: { ac_store: "AC_MAIN_STORE" },
+        work_directory: "/tmp/nativelink/spot-spillover-example/work-az-spot-2",
+        max_inflight_tasks: 16,
+        platform_properties: {
+          cpu_count: { values: ["16"] },
+          OSFamily: { values: ["linux"] },
+          worker_tier: { values: ["spot"] },
+          "worker-host": { values: ["az-spot-2"] },
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      name: "public",
+      listener: { http: { socket_address: "127.0.0.1:50061" } },
+      services: {
+        cas: [{ cas_store: "CAS_MAIN_STORE" }],
+        ac: [{ ac_store: "AC_MAIN_STORE" }],
+        bytestream: [{ cas_store: "CAS_MAIN_STORE" }],
+        execution: [{ cas_store: "CAS_MAIN_STORE", scheduler: "MAIN_SCHEDULER" }],
+        capabilities: [
+          { remote_execution: { scheduler: "MAIN_SCHEDULER" }, remote_cache_compression: true },
+        ],
+      },
+    },
+    {
+      name: "worker_api",
+      listener: { http: { socket_address: "127.0.0.1:50062" } },
+      services: { worker_api: { scheduler: "MAIN_SCHEDULER" } },
+    },
+    {
+      name: "admin",
+      listener: { http: { socket_address: "127.0.0.1:50063" } },
+      services: { admin: {}, health: {} },
+    },
+  ],
+}

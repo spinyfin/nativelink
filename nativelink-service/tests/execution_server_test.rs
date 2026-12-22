@@ -47,15 +47,14 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::operation_state_manager::{ActionStateResult, ActionStateResultStream};
-use nativelink_util::origin_event::{
-    BAZEL_METADATA_KEY, OriginMetadata, request_metadata_to_baggage,
-};
+use nativelink_util::origin_event::{BAZEL_REQUESTMETADATA_HEADER, OriginMetadata};
 use nativelink_util::store_trait::{StoreDriver, StoreLike};
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt};
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use prost::Message as _;
+use tonic::metadata::MetadataValue;
 use tonic::{Code as TonicCode, Request};
 
 const INSTANCE_NAME: &str = "instance_name";
@@ -552,19 +551,23 @@ async fn buck2_execution_scope_preserves_cache_key_and_isolates_invocations() ->
         (true, "", "", ""),
     ] {
         let (server, scheduler) = make_execution_server_with_isolation(&store_manager, enabled)?;
-        let mut baggage = vec![KeyValue::new(ENDUSER_ID, identity)];
+        let baggage = vec![KeyValue::new(ENDUSER_ID, identity)];
+        let mut grpc_request = Request::new(make_execute_request(action_digest));
+        // Isolation keys off trusted RequestMetadata rebuilt from
+        // requestmetadata-bin, not inbound OTel baggage.
         if !tool.is_empty() {
-            baggage.push(KeyValue::new(
-                BAZEL_METADATA_KEY,
-                request_metadata_to_baggage(&RequestMetadata {
-                    tool_details: Some(ToolDetails {
-                        tool_name: tool.to_string(),
-                        ..Default::default()
-                    }),
-                    tool_invocation_id: invocation.to_string(),
+            let metadata = RequestMetadata {
+                tool_details: Some(ToolDetails {
+                    tool_name: tool.to_string(),
                     ..Default::default()
                 }),
-            ));
+                tool_invocation_id: invocation.to_string(),
+                ..Default::default()
+            };
+            grpc_request.metadata_mut().insert_bin(
+                BAZEL_REQUESTMETADATA_HEADER,
+                MetadataValue::from_bytes(&metadata.encode_to_vec()),
+            );
         }
         let state = MockActionStateResult {
             states: vec![Arc::new(ActionState {
@@ -576,7 +579,7 @@ async fn buck2_execution_scope_preserves_cache_key_and_isolates_invocations() ->
         };
         let (response, (_, info)) = tokio::join!(
             server
-                .execute(Request::new(make_execute_request(action_digest)))
+                .execute(grpc_request)
                 .with_context(Context::current_with_baggage(baggage)),
             scheduler.expect_add_action(Ok(Box::new(state))),
         );

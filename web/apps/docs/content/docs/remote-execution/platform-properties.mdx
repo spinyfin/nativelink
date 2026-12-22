@@ -286,6 +286,36 @@ canonical use.
 <SourceLink file="nativelink-config/src/cas_server.rs" symbol="WorkerProperty" />
 <SourceLink file="nativelink-worker/src/worker_utils.rs" symbol="make_connect_worker_request" />
 
+## Opt-in Linux test-only Spot spillover [#opt-in-linux-test-only-spot-spillover]
+
+`SimpleSpec.spot_spillover` is an opt-in scheduler policy. When it is unset,
+scheduler behaviour is unchanged and a worker that advertises
+`worker_tier=spot` is rejected. When it is set, the scheduler may place
+eligible Linux tests onto configured Spot workers after every eligible local
+worker is full.
+
+Eligibility is derived only from the decoded Bazel
+`build.bazel.remote.execution.v2.requestmetadata-bin` header:
+`action_mnemonic` must be exactly `TestRunner` and the action must request
+`OSFamily=linux` without a local pin. Caller platform properties, OTel
+`baggage` keys, and configuration rewrites cannot grant eligibility. Missing,
+unknown, corrupt, or non-test metadata stay on static workers.
+
+Placement prefers the local tier, then Spot, using the configured allocation
+strategy inside each tier. A quarantined Spot host admits only an eligible
+Linux `TestRunner` with an exact `worker-host` pin to that host. While
+spillover is disabled (config default or the runtime off switch), connected
+Spot workers stay registered for inspection and receive no actions, including
+probes.
+
+The scheduler must declare `OSFamily`, `local_only`, `worker_tier`, and
+`worker-host` as `exact`. Static workers advertise `worker_tier=local`,
+`local_only=1`, and a non-empty `worker-host`. Spot workers advertise
+`worker_tier=spot`, `OSFamily=linux`, a `worker-host` listed in `spot_hosts`,
+and omit `local_only`.
+
+<SourceLink file="nativelink-config/src/schedulers.rs" symbol="SpotSpilloverSpec" />
+
 ## About `container-image` [#about-container-image]
 
 It appears in nearly every example config and it is worth being precise about

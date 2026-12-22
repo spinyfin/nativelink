@@ -19,7 +19,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use mock_instant::global::SystemTime as MockSystemTime;
-use nativelink_config::schedulers::SimpleSpec;
+use nativelink_config::schedulers::{PropertyType, SimpleSpec, SpotSpilloverSpec};
 use nativelink_config::stores::RedisSpec;
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
@@ -46,7 +46,11 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
-use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::platform_properties::{
+    LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX, OS_FAMILY_PROPERTY, PlatformProperties,
+    SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE, WORKER_HOST_PROPERTY, WORKER_TIER_LOCAL,
+    WORKER_TIER_PROPERTY, WORKER_TIER_SPOT,
+};
 use nativelink_util::store_trait::SchedulerStore;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
@@ -721,5 +725,160 @@ async fn an_update_against_a_vanished_record_leaves_nothing_behind() -> Result<(
 async fn unset_retention_is_the_shared_default_not_forever() -> Result<(), Error> {
     assert_eq!(retain_completed_for_s(0), 60);
     assert_eq!(retain_completed_for_s(30), 30);
+    Ok(())
+}
+
+async fn add_typed_worker(
+    scheduler: &SimpleScheduler,
+    host: &str,
+    tier: &str,
+    slots: u64,
+) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
+    let mut raw = HashMap::from([
+        ("cpu_count".to_string(), slots.to_string()),
+        (OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string()),
+        (WORKER_TIER_PROPERTY.to_string(), tier.to_string()),
+        (WORKER_HOST_PROPERTY.to_string(), host.to_string()),
+    ]);
+    if tier == WORKER_TIER_LOCAL {
+        raw.insert(
+            LOCAL_ONLY_PROPERTY.to_string(),
+            LOCAL_ONLY_VALUE.to_string(),
+        );
+    }
+    let props = scheduler
+        .get_platform_property_manager()
+        .make_platform_properties(raw)?;
+    let worker_id = WorkerId(format!("{host}-worker"));
+    let (tx, mut rx) = mpsc::channel(64);
+    let worker = Worker::new(worker_id.clone(), props, tx, NOW_TIME, slots);
+    scheduler
+        .add_worker(worker)
+        .await
+        .err_tip(|| "Failed to add worker")?;
+    tokio::task::yield_now().await;
+    verify_initial_connection_message(worker_id, &mut rx).await;
+    Ok(rx)
+}
+
+fn redis_spot_action(digest: DigestInfo, spot_eligible: bool) -> Arc<ActionInfo> {
+    let mut platform_properties = HashMap::from([
+        (OS_FAMILY_PROPERTY.to_string(), OS_FAMILY_LINUX.to_string()),
+        ("cpu_count".to_string(), "1".to_string()),
+    ]);
+    if spot_eligible {
+        platform_properties.insert(
+            SPOT_ELIGIBLE_PROPERTY.to_string(),
+            SPOT_ELIGIBLE_VALUE.to_string(),
+        );
+    }
+    Arc::new(ActionInfo {
+        command_digest: DigestInfo::zero_digest(),
+        input_root_digest: DigestInfo::zero_digest(),
+        timeout: Duration::from_secs(1),
+        platform_properties,
+        priority: 0,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: SystemTime::UNIX_EPOCH,
+        unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest,
+        }),
+    })
+}
+
+/// `StoreAwaitedActionDb::add_action` must fork an ineligible joiner as
+/// Uncacheable when the shared operation is already executing on Spot.
+#[nativelink_test]
+async fn ineligible_join_of_executing_spot_action_forks_uncacheable() -> Result<(), Error> {
+    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let fake_redis_port = fake_redis_backend.clone().run().await;
+    let spec = RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
+        experimental_pub_sub_channel: Some("spot-join".to_string()),
+        ..Default::default()
+    };
+    let store = RedisStore::new_standard(spec).await.expect("Working spec");
+    fake_redis_backend.set_subscription_manager(store.subscription_manager().await.unwrap());
+
+    let notifier = Arc::new(Notify::new());
+    let awaited_action_db = StoreAwaitedActionDb::new(
+        store,
+        notifier.clone(),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await
+    .unwrap();
+    let simple_spec = SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([
+            ("cpu_count".to_string(), PropertyType::Minimum),
+            (OS_FAMILY_PROPERTY.to_string(), PropertyType::Exact),
+            (LOCAL_ONLY_PROPERTY.to_string(), PropertyType::Exact),
+            (WORKER_TIER_PROPERTY.to_string(), PropertyType::Exact),
+            (WORKER_HOST_PROPERTY.to_string(), PropertyType::Exact),
+        ])),
+        spot_spillover: Some(SpotSpilloverSpec {
+            enabled: true,
+            spot_hosts: vec!["az-spot-1".to_string()],
+            quarantined_hosts: Vec::new(),
+            quarantine_on_connect: false,
+        }),
+        ..SimpleSpec::default()
+    };
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        &simple_spec,
+        awaited_action_db,
+        || async {},
+        notifier,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let mut rx_local = add_typed_worker(&scheduler, "linux-local-1", WORKER_TIER_LOCAL, 1).await?;
+    let mut rx_spot = add_typed_worker(&scheduler, "az-spot-1", WORKER_TIER_SPOT, 8).await?;
+
+    let fill = redis_spot_action(DigestInfo::new([1; 32], 1), false);
+    let _fill_listener = scheduler
+        .add_action(OperationId::from("fill"), fill)
+        .await?;
+    scheduler.do_try_match_for_test().await?;
+    assert!(matches!(
+        rx_local.try_recv().expect("local fill").update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
+
+    let digest = DigestInfo::new([42; 32], 123);
+    let executing = scheduler
+        .add_action(
+            OperationId::from("eligible"),
+            redis_spot_action(digest, true),
+        )
+        .await?;
+    scheduler.do_try_match_for_test().await?;
+    assert!(matches!(
+        rx_spot.try_recv().expect("spot eligible").update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
+    let (executing_state, _) = executing.as_state().await?;
+    assert_eq!(executing_state.stage, ActionStage::Executing);
+
+    let forked = scheduler
+        .add_action(
+            OperationId::from("ineligible"),
+            redis_spot_action(digest, false),
+        )
+        .await?;
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(rx_spot.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    let (forked_state, _) = forked.as_state().await?;
+    assert_eq!(forked_state.stage, ActionStage::Queued);
+    let (still_executing, _) = executing.as_state().await?;
+    assert_eq!(still_executing.stage, ActionStage::Executing);
     Ok(())
 }

@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::{Future, FutureExt, StreamExt, future};
-use nativelink_config::schedulers::SimpleSpec;
+use nativelink_config::schedulers::{PropertyType, SimpleSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
@@ -40,7 +40,9 @@ use nativelink_util::operation_state_manager::{
     OperationFilter, OperationStageFlags, OrderDirection, UpdateOperationType,
 };
 use nativelink_util::origin_event::{OriginMetadata, get_node_id};
-use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::platform_properties::{
+    LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, PlatformProperties, SPOT_ELIGIBLE_PROPERTY,
+};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
@@ -54,7 +56,9 @@ use tokio::time::Duration;
 use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
 
-use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
+use crate::api_worker_scheduler::{
+    AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction, is_canonical_spot_eligible,
+};
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerScheduler};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
@@ -242,6 +246,13 @@ pub struct SimpleScheduler {
     /// burst drains in a few passes. See `unsatisfiable_fail_cap`.
     last_unsatisfiable_backlog: AtomicUsize,
 
+    /// When `spot_spillover` is configured with `local_only: "exact"`, stamp
+    /// `local_only=1` onto any action lacking canonical Spot eligibility so
+    /// compiles, links, XML helpers, macOS actions, and non-test explicit pins
+    /// are strictly excluded from Spot workers in both the capability index and
+    /// admin demand listings.
+    enforce_local_only_default: bool,
+
     /// The clock the state manager uses.
     now_fn: Box<dyn Fn() -> SystemTime + Send + Sync>,
 }
@@ -367,8 +378,20 @@ impl SimpleScheduler {
     async fn inner_add_action(
         &self,
         client_operation_id: OperationId,
-        action_info: Arc<ActionInfo>,
+        mut action_info: Arc<ActionInfo>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
+        if self.enforce_local_only_default
+            && !is_canonical_spot_eligible(&action_info.platform_properties)
+        {
+            let action_info_mut = Arc::make_mut(&mut action_info);
+            action_info_mut
+                .platform_properties
+                .remove(SPOT_ELIGIBLE_PROPERTY);
+            action_info_mut.platform_properties.insert(
+                LOCAL_ONLY_PROPERTY.to_string(),
+                LOCAL_ONLY_VALUE.to_string(),
+            );
+        }
         let action_state_result = self
             .client_state_manager
             .add_action(client_operation_id.clone(), action_info)
@@ -404,6 +427,15 @@ impl SimpleScheduler {
 
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
         self.do_try_match(true).await
+    }
+
+    /// Pause `RunAction` after worker selection so tests can disable or
+    /// quarantine in that window.
+    pub fn set_dispatch_pause_for_test(
+        &self,
+        pause: Option<Arc<crate::api_worker_scheduler::DispatchPause>>,
+    ) {
+        self.worker_scheduler.set_dispatch_pause_for_test(pause);
     }
 
     /// A pass as production runs it between logging intervals: cached
@@ -1368,7 +1400,12 @@ impl SimpleScheduler {
         // The id this scheduler publishes its fleet to its peers under, and
         // takes its turn holding workers by.
         let scheduler_id = Uuid::new_v4().hyphenated().to_string();
-        let worker_scheduler = ApiWorkerScheduler::new(
+        let enforce_local_only_default = spec.spot_spillover.is_some()
+            && platform_property_manager
+                .get_known_properties()
+                .get(LOCAL_ONLY_PROPERTY)
+                == Some(&PropertyType::Exact);
+        let worker_scheduler = ApiWorkerScheduler::new_with_spot_spillover(
             state_manager.clone(),
             platform_property_manager.clone(),
             spec.allocation_strategy,
@@ -1376,6 +1413,7 @@ impl SimpleScheduler {
             spec.memory_escalation.clone(),
             spec.reservation_hold,
             spec.worker_outcome_tripwire,
+            spec.spot_spillover.clone(),
             worker_change_notify.clone(),
             worker_timeout_s,
             unacknowledged_kill_timeout_s,
@@ -1666,6 +1704,7 @@ impl SimpleScheduler {
                     .map(|timeout| Mutex::new(UnsatisfiableTracker::new(Some(timeout)))),
                 avoid_fallback_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
+                enforce_local_only_default,
                 now_fn: scheduler_now_fn,
             }
         });
@@ -1810,6 +1849,32 @@ impl WorkerScheduler for SimpleScheduler {
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {
         self.worker_scheduler
             .set_drain_worker(worker_id, is_draining)
+            .await
+    }
+
+    async fn set_spot_spillover_enabled(&self, enabled: bool) -> Result<(), Error> {
+        self.worker_scheduler
+            .set_spot_spillover_enabled(enabled)
+            .await
+    }
+
+    async fn spot_spillover_enabled(&self) -> bool {
+        self.worker_scheduler.spot_spillover_enabled().await
+    }
+
+    async fn set_spot_worker_quarantine(
+        &self,
+        worker_host: &str,
+        is_quarantined: bool,
+    ) -> Result<(), Error> {
+        self.worker_scheduler
+            .set_spot_worker_quarantine(worker_host, is_quarantined)
+            .await
+    }
+
+    async fn is_spot_worker_quarantined(&self, worker_host: &str) -> bool {
+        self.worker_scheduler
+            .is_spot_worker_quarantined(worker_host)
             .await
     }
 

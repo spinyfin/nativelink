@@ -55,6 +55,7 @@ type CheckActions = HashMap<
     ActionUniqueKey,
     Vec<(
         OperationId,
+        Arc<ActionInfo>,
         oneshot::Sender<Result<Box<dyn ActionStateResult>, Error>>,
     )>,
 >;
@@ -113,12 +114,13 @@ fn subscribe_to_existing_action(
     inflight_cache_checks: &mut MutexGuard<CheckActions>,
     unique_qualifier: &ActionUniqueKey,
     client_operation_id: &OperationId,
+    action_info: &Arc<ActionInfo>,
 ) -> Option<ActionStateResultOneshot> {
     inflight_cache_checks
         .get_mut(unique_qualifier)
         .map(|oneshots| {
             let (tx, rx) = oneshot::channel();
-            oneshots.push((client_operation_id.clone(), tx));
+            oneshots.push((client_operation_id.clone(), action_info.clone(), tx));
             rx
         })
 }
@@ -197,22 +199,30 @@ impl CacheLookupScheduler {
                 &mut inflight_cache_checks,
                 &unique_key,
                 &client_operation_id,
+                &action_info,
             )
-            .ok_or_else(move || {
-                let (action_listener_tx, action_listener_rx) = oneshot::channel();
-                inflight_cache_checks.insert(
-                    unique_key.clone(),
-                    vec![(client_operation_id, action_listener_tx)],
-                );
-                // In the event we loose the reference to our `scope_guard`, it will remove
-                // the action from the inflight_cache_checks map.
-                let inflight_cache_checks = self.inflight_cache_checks.clone();
-                (
-                    action_listener_rx,
-                    guard((), move |()| {
-                        inflight_cache_checks.lock().remove(&unique_key);
-                    }),
-                )
+            .ok_or_else({
+                let action_info_for_inflight = action_info.clone();
+                move || {
+                    let (action_listener_tx, action_listener_rx) = oneshot::channel();
+                    inflight_cache_checks.insert(
+                        unique_key.clone(),
+                        vec![(
+                            client_operation_id,
+                            action_info_for_inflight,
+                            action_listener_tx,
+                        )],
+                    );
+                    // In the event we loose the reference to our `scope_guard`, it will remove
+                    // the action from the inflight_cache_checks map.
+                    let inflight_cache_checks = self.inflight_cache_checks.clone();
+                    (
+                        action_listener_rx,
+                        guard((), move |()| {
+                            inflight_cache_checks.lock().remove(&unique_key);
+                        }),
+                    )
+                }
             })
         };
         let (action_listener_rx, scope_guard) = match cache_check_result {
@@ -290,7 +300,7 @@ impl CacheLookupScheduler {
                         })
                     };
 
-                    for (client_operation_id, pending_tx) in pending_txs {
+                    for (client_operation_id, _client_action_info, pending_tx) in pending_txs {
                         action_state.client_operation_id = client_operation_id;
                         // Ignore errors here, as the other end may have hung up.
                         drop(pending_tx.send(Ok(Box::new(CacheLookupActionStateResult {
@@ -321,12 +331,15 @@ impl CacheLookupScheduler {
                 return; // Noone is waiting for this action anymore.
             };
 
-            for (client_operation_id, pending_tx) in pending_txs {
+            for (client_operation_id, client_action_info, pending_tx) in pending_txs {
                 // Ignore errors here, as the other end may have hung up.
+                // Forward each client's own action_info so Spot eligibility is
+                // reconciled at the awaited-action DB rather than inherited
+                // from whichever request started the shared cache lookup.
                 drop(
                     pending_tx.send(
                         action_scheduler
-                            .add_action(client_operation_id, action_info.clone())
+                            .add_action(client_operation_id, client_action_info)
                             .await,
                     ),
                 );
