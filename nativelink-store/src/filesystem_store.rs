@@ -2215,7 +2215,9 @@ async fn cold_scan_inner<Fe: FileEntry>(
                     secs,
                     &store.shared_context,
                 );
-                if let Some(superseded_gen) = store.cold_scan_tracker.superseded_generation(&p.key)
+                if !store.is_live_emplaced(&p.key, p.generation.inner())
+                    && let Some(superseded_gen) =
+                        store.cold_scan_tracker.superseded_generation(&p.key)
                     && p.generation.inner() < superseded_gen
                 {
                     superseded_to_retire.push(entry);
@@ -2905,14 +2907,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await;
     }
 
+    fn is_live_emplaced(&self, key: &StoreKey<'static>, generation: u64) -> bool {
+        self.live_emplaced
+            .lock()
+            .contains(&(key.clone(), generation))
+    }
+
     async fn drop_scanned_if_superseded(&self, key: &StoreKey<'static>, candidate: &Arc<Fe>) {
         let candidate_generation = candidate.generation().inner();
         // A live upload published this file; its own insert decides its fate.
-        if self
-            .live_emplaced
-            .lock()
-            .contains(&(key.clone(), candidate_generation))
-        {
+        if self.is_live_emplaced(key, candidate_generation) {
             return;
         }
         let superseded = self.cold_scan_tracker.superseded_generation(key);
@@ -4101,14 +4105,10 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     self.block_size,
                     &self.shared_context,
                 );
-                self.evicting_map
-                    .insert_discovered_batch(
-                        [discovered],
-                        compare_discovered_generations,
-                        false,
-                        true,
-                    )
-                    .await;
+                // Unref directly instead of inserting into `evicting_map`:
+                // `evicting_map.remove()` evicts before popping, so inserting
+                // an unhydrated entry first can evict an unrelated live entry.
+                discovered.1.unref().await;
                 drop(claimed_slots);
                 self.hydration_batch_notify.notify_waiters();
             }

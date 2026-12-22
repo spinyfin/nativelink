@@ -1421,3 +1421,130 @@ async fn mutation_before_live_publication_forces_shutdown_rewrite() -> Result<()
     reopen_hooks.release_hydration_after_prepare();
     Ok(())
 }
+
+#[nativelink_test]
+async fn cold_scan_does_not_retire_live_upload_when_removed_after_rename() -> Result<(), Error> {
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("c1-live-remove-content"),
+        temp_path: make_temp_path("c1-live-remove-temp"),
+        block_size: 1,
+        ..Default::default()
+    };
+    let keys = [
+        digest_for(81, 4),
+        digest_for(82, 4),
+        digest_for(83, 4),
+        digest_for(84, 4),
+    ];
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        for digest in keys {
+            store
+                .update_oneshot(digest, Bytes::from_static(b"old!"))
+                .await?;
+        }
+    }
+
+    let hooks = FilesystemStoreTestHooks::default();
+    hooks.hold_cold_scan_before_readdir();
+    hooks.hold_emplace_after_rename();
+    hooks.set_cold_scan_readdir_chunk(16);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
+    hooks.wait_until_cold_scan_paused().await;
+
+    // Upload publishes generation G and pauses before its map insert.
+    let target = keys[1];
+    let uploading = store.clone();
+    let upload_task = tokio::spawn(async move {
+        uploading
+            .update_oneshot(target, Bytes::from_static(b"new!"))
+            .await
+    });
+    hooks.wait_until_emplace_after_rename_paused().await;
+
+    // A concurrent remove records tombstone G + 1 while generation G is still
+    // in live_emplaced. The cold scan must not unref the file on disk.
+    assert!(Pin::new(store.as_ref()).remove(target.into()).await?);
+    hooks.release_cold_scan();
+    timeout(Duration::from_secs(10), store.wait_for_background_scan())
+        .await
+        .expect("cold scan did not finish");
+
+    hooks.release_emplace_after_rename();
+    timeout(Duration::from_secs(10), upload_task)
+        .await
+        .expect("upload hung")
+        .expect("upload task panicked")?;
+
+    assert_eq!(
+        store.get_part_unchunked(target, 0, None).await?,
+        Bytes::from_static(b"new!"),
+        "cold scan pre-insert filter must not unref a live emplaced file"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn remove_unhydrated_snapshot_key_does_not_evict_live_entry() -> Result<(), Error> {
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("c3-remove-no-evict-content"),
+        temp_path: make_temp_path("c3-remove-no-evict-temp"),
+        block_size: 4096,
+        ..Default::default()
+    };
+    let k1 = digest_for(101, 4);
+    let k2 = digest_for(102, 4);
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        for digest in [k1, k2] {
+            store
+                .update_oneshot(digest, Bytes::from_static(b"data"))
+                .await?;
+        }
+        store.persist_index_on_shutdown().await;
+    }
+
+    let reopen_spec = FilesystemSpec {
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 4096 + 1,
+            ..Default::default()
+        }),
+        ..spec
+    };
+    let hooks = FilesystemStoreTestHooks::default();
+    hooks.set_hydration_insert_chunk(1);
+    hooks.hold_hydration_after_prepare();
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&reopen_spec, 1, hooks.clone())
+            .await?;
+    timeout(
+        Duration::from_secs(10),
+        hooks.wait_until_hydration_after_prepare_paused(),
+    )
+    .await
+    .expect("hydration did not pause");
+
+    // Upload a fresh live key so the map is at max_bytes while k1 (LRU) remains
+    // unhydrated (hydration processes MRU-to-LRU with chunk size 1, so only k2
+    // is claimed by the paused batch).
+    let live = digest_for(103, 4);
+    store
+        .update_oneshot(live, Bytes::from_static(b"live"))
+        .await?;
+    assert_eq!(store.has(live).await?, Some(4));
+
+    // Removing the unhydrated k1 must not evict `live` just to remove k1 moments later.
+    assert!(Pin::new(store.as_ref()).remove(k1.into()).await?);
+    assert_eq!(
+        store.has(live).await?,
+        Some(4),
+        "removing an unhydrated snapshot key must not evict a live entry"
+    );
+
+    hooks.release_hydration_after_prepare();
+    timeout(Duration::from_secs(10), store.wait_for_background_scan())
+        .await
+        .expect("hydration did not finish");
+    Ok(())
+}

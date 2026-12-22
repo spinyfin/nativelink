@@ -1,6 +1,6 @@
 # Changes carried above upstream NativeLink
 
-Base: [v1.8.6](https://github.com/TraceMachina/nativelink/tree/37f3b206a8e6d55613abae2b18a0665fff24e096) (`37f3b206a8e6d55613abae2b18a0665fff24e096`). `git log 37f3b206a8e6..HEAD` shows each change with its full rationale.
+Base: [v1.8.6](https://github.com/TraceMachina/nativelink/tree/37f3b206a8e6d55613abae2b18a0665fff24e096) (`37f3b206a8e6d55613abae2b18a0665fff24e096`). `git log 37f3b206a8e6..HEAD` shows each change with its full rationale. Merge PRs carrying patch series with a merge commit (not a squash merge) if per-patch SHAs are recorded here; PR #4 was squash-merged as `fb9dd269be7c`.
 
 | Change | Area | Introducing commit | Why carried | Upstream issue / PR | Drop condition on upstream upgrade |
 | --- | --- | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ Base: [v1.8.6](https://github.com/TraceMachina/nativelink/tree/37f3b206a8e6d5561
 | cache-events-tests | nativelink-store, nativelink-util | `01056fb0cf95` | Native eviction accounting for the hub dashboard | Fork only for now | a release reports the same events, or the dashboard stops using them |
 | hub-cpu-default-test | nativelink-service | `9f16251a5631` | Regression tests for hub.json5 default cpu_count=1 and OSFamily routing | Fork only (tests mono's hub.json5) | hub.json5 scheduler tests move elsewhere |
 | store-lookups | nativelink-service, nativelink-store, nativelink-util | `8b752f1fb324` | Per-store hit, miss and served-byte counts for the hub dashboard | Fork only for now | a release reports the same counts, or the dashboard stops using them |
-| fast-filesystem-startup-core | nativelink-store, nativelink-util, src | `8019de457a89` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
-| fast-filesystem-startup-store | nativelink-store | `c768b64e811f` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
-| fast-filesystem-startup-tests | nativelink-store | `a268b2c63b50` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
-| sigterm-during-startup | src | `cecb1de96c52` | SIGTERM during hub startup must exit 143/130 instead of finishing startup | Fork completion of the fast-filesystem-startup port (spinyfin/mono#5290, #5312) | a release exits on SIGTERM during startup |
+| fast-filesystem-startup-core | nativelink-store, nativelink-util, src | `fb9dd269be7c` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
+| fast-filesystem-startup-store | nativelink-store | `fb9dd269be7c` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
+| fast-filesystem-startup-tests | nativelink-store | `fb9dd269be7c` | Persist EvictingMap index on clean shutdown and move cold directory scans off startup | Candidate (high), not yet sent | a release carries the change and its tests |
+| sigterm-during-startup | src | `fb9dd269be7c` | SIGTERM during hub startup must exit 143/130 instead of finishing startup | Fork completion of the fast-filesystem-startup port (spinyfin/mono#5290, #5312) | a release exits on SIGTERM during startup |
