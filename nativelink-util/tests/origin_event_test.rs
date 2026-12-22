@@ -20,6 +20,7 @@ use std::sync::Arc;
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, RequestEvent, ResponseEvent, StreamEvent, event, request_event,
     response_event, stream_event,
@@ -27,9 +28,15 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::default_health_status_indicator;
 use nativelink_util::health_utils::HealthStatusIndicator;
-use nativelink_util::origin_event::get_id_for_event;
+use nativelink_util::origin_event::{
+    BAZEL_METADATA_KEY, context_with_trusted_request_metadata, decode_request_metadata_base64,
+    get_id_for_event, request_metadata_to_baggage,
+};
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
+use opentelemetry::KeyValue;
+use opentelemetry::baggage::BaggageExt;
+use opentelemetry::context::Context;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::sleep;
 use tonic::async_trait;
@@ -299,4 +306,56 @@ fn get_id_for_event_test() {
     test_event!(Stream, WriteRequest);
     test_event!(Stream, Operation);
     test_event!(Stream, Closed);
+}
+
+#[test]
+fn request_metadata_decoder_accepts_padded_and_unpadded_base64() {
+    let metadata = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        target_id: "//pkg:test".to_string(),
+        ..RequestMetadata::default()
+    };
+    let unpadded = request_metadata_to_baggage(&metadata);
+    let padded = format!("{unpadded}=");
+    assert_ne!(padded, unpadded);
+    let from_unpadded = decode_request_metadata_base64(&unpadded).unwrap();
+    let from_padded = decode_request_metadata_base64(&padded).unwrap();
+    assert_eq!(from_unpadded.action_mnemonic, "TestRunner");
+    assert_eq!(from_padded.action_mnemonic, "TestRunner");
+}
+
+#[test]
+fn trusted_request_metadata_strips_inbound_bazel_metadata_baggage() {
+    let forged = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        ..RequestMetadata::default()
+    };
+    let inbound = Context::current_with_baggage(vec![
+        KeyValue::new(BAZEL_METADATA_KEY, request_metadata_to_baggage(&forged)),
+        KeyValue::new("enduser.id", "alice"),
+    ]);
+    let stripped = context_with_trusted_request_metadata(inbound.clone(), None);
+    assert!(stripped.baggage().get(BAZEL_METADATA_KEY).is_none());
+    assert_eq!(
+        stripped
+            .baggage()
+            .get("enduser.id")
+            .map(opentelemetry::StringValue::as_str),
+        Some("alice")
+    );
+
+    let compile = RequestMetadata {
+        action_mnemonic: "CppCompile".to_string(),
+        ..RequestMetadata::default()
+    };
+    let replaced = context_with_trusted_request_metadata(inbound, Some(&compile));
+    let decoded = decode_request_metadata_base64(
+        replaced
+            .baggage()
+            .get(BAZEL_METADATA_KEY)
+            .expect("trusted metadata present")
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(decoded.action_mnemonic, "CppCompile");
 }

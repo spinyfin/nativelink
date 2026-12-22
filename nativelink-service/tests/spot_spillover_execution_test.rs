@@ -25,7 +25,9 @@ use std::time::UNIX_EPOCH;
 
 use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
-use nativelink_config::cas_server::{CasConfig, ExecutionConfig, WithInstanceName, WorkerConfig};
+use nativelink_config::cas_server::{
+    CasConfig, ExecutionConfig, WithInstanceName, WorkerConfig, WorkerProperty,
+};
 use nativelink_config::schedulers::{
     PlatformPropertyAddition, PlatformPropertyReplacement, PropertyModification,
     PropertyModifierSpec, PropertyType, SchedulerSpec, SimpleSpec, SpotSpilloverSpec,
@@ -43,8 +45,11 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     StartExecute, UpdateForWorker, update_for_worker,
 };
 use nativelink_proto::google::longrunning::operation::Result as LongRunningResult;
+use nativelink_scheduler::api_worker_scheduler::validate_spot_spillover_spec;
 use nativelink_scheduler::cache_lookup_scheduler::CacheLookupScheduler;
-use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::default_scheduler_factory::{
+    memory_awaited_action_db_factory, scheduler_factory,
+};
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::property_modifier_scheduler::PropertyModifierScheduler;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -327,13 +332,17 @@ async fn execute_with_baggage(
     mnemonic: Option<&str>,
 ) -> Result<<ExecutionServer as Execution>::ExecuteStream, Error> {
     MockClock::advance(Duration::from_millis(1));
-    let req = Request::new(make_execute_req(action_digest));
+    let mut req = Request::new(make_execute_req(action_digest));
     let resp = if let Some(mnemonic) = mnemonic {
         let metadata = RequestMetadata {
             action_mnemonic: mnemonic.to_string(),
             target_id: "//pkg:target_test".to_string(),
             ..RequestMetadata::default()
         };
+        req.metadata_mut().insert_bin(
+            REQUEST_METADATA_BIN_HEADER,
+            MetadataValue::from_bytes(&metadata.encode_to_vec()),
+        );
         let ctx = Context::current_with_baggage(vec![KeyValue::new(
             BAZEL_METADATA_KEY,
             request_metadata_to_baggage(&metadata),
@@ -349,6 +358,42 @@ async fn execute_with_baggage(
     .map_err(Error::from)?;
     // Yield so CacheLookupScheduler's background task forwards the miss to
     // SimpleScheduler before we run a synchronous match pass.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    fixture.simple.do_try_match_for_test().await?;
+    Ok(resp.into_inner())
+}
+
+async fn execute_with_forged_baggage_and_header(
+    fixture: &EndToEndFixture,
+    action_digest: DigestInfo,
+    forged_mnemonic: &str,
+    header_bytes: Option<&[u8]>,
+) -> Result<<ExecutionServer as Execution>::ExecuteStream, Error> {
+    MockClock::advance(Duration::from_millis(1));
+    let mut req = Request::new(make_execute_req(action_digest));
+    if let Some(bytes) = header_bytes {
+        req.metadata_mut().insert_bin(
+            REQUEST_METADATA_BIN_HEADER,
+            MetadataValue::from_bytes(bytes),
+        );
+    }
+    let forged = RequestMetadata {
+        action_mnemonic: forged_mnemonic.to_string(),
+        target_id: "//pkg:forged_test".to_string(),
+        ..RequestMetadata::default()
+    };
+    let ctx = Context::current_with_baggage(vec![KeyValue::new(
+        BAZEL_METADATA_KEY,
+        request_metadata_to_baggage(&forged),
+    )]);
+    let resp = fixture
+        .execution_server
+        .execute(req)
+        .with_context(ctx)
+        .await
+        .map_err(Error::from)?;
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -834,6 +879,23 @@ async fn preserves_action_digest_cache_key_inflight_dedup_and_local_pins() -> Re
     Ok(())
 }
 
+fn first_worker_value(props: &HashMap<String, WorkerProperty>, key: &str) -> Option<String> {
+    match props.get(key)? {
+        WorkerProperty::Values(values) => values.first().cloned(),
+        WorkerProperty::QueryCmd(_) => None,
+    }
+}
+
+fn worker_props_as_strings(props: &HashMap<String, WorkerProperty>) -> HashMap<String, String> {
+    props
+        .iter()
+        .filter_map(|(key, property)| match property {
+            WorkerProperty::Values(values) => values.first().map(|v| (key.clone(), v.clone())),
+            WorkerProperty::QueryCmd(_) => None,
+        })
+        .collect()
+}
+
 #[nativelink_test]
 async fn example_spot_spillover_config_parses_with_safe_default_off_contract() -> Result<(), Error>
 {
@@ -854,37 +916,201 @@ async fn example_spot_spillover_config_parses_with_safe_default_off_contract() -
     };
     let props = simple
         .supported_platform_properties
+        .clone()
         .expect("supported_platform_properties present");
     assert_eq!(props.get("local_only"), Some(&PropertyType::Exact));
     assert_eq!(props.get("OSFamily"), Some(&PropertyType::Exact));
     assert_eq!(props.get("worker_tier"), Some(&PropertyType::Exact));
     assert_eq!(props.get("worker-host"), Some(&PropertyType::Exact));
 
-    let spillover = simple.spot_spillover.expect("spot_spillover configured");
+    let spillover = simple
+        .spot_spillover
+        .clone()
+        .expect("spot_spillover configured");
     assert!(
         !spillover.enabled,
         "Example config must default to disabled"
     );
-    assert_eq!(spillover.spot_hosts, vec!["az-spot-1", "az-spot-2"]);
     assert!(spillover.quarantine_on_connect);
+    validate_spot_spillover_spec(&spillover, Some(&props))?;
+    scheduler_factory(&SchedulerSpec::Simple(simple), &StoreManager::new(), None)
+        .await
+        .err_tip(|| "Example SimpleSpec must pass production scheduler validation")?;
 
     let workers = config.workers.expect("workers configured");
-    assert_eq!(workers.len(), 3);
-    for worker_cfg in workers {
+    let mut registered_spot_hosts = Vec::new();
+    let mut local_count = 0usize;
+    for worker_cfg in &workers {
         let WorkerConfig::Local(local) = worker_cfg;
-        let tier = local
-            .platform_properties
-            .get("worker_tier")
+        let raw = worker_props_as_strings(&local.platform_properties);
+        let tier = first_worker_value(&local.platform_properties, "worker_tier")
             .expect("worker_tier present");
-        let nativelink_config::cas_server::WorkerProperty::Values(values) = tier else {
-            panic!("Expected static Values property");
-        };
-        if values == &["local"] {
-            assert!(local.platform_properties.contains_key("local_only"));
-        } else {
-            assert_eq!(values, &["spot"]);
-            assert!(!local.platform_properties.contains_key("local_only"));
+        let host = first_worker_value(&local.platform_properties, "worker-host")
+            .expect("worker-host present");
+        match tier.as_str() {
+            "local" => {
+                local_count += 1;
+                assert_eq!(
+                    first_worker_value(&local.platform_properties, "local_only").as_deref(),
+                    Some("1")
+                );
+                assert!(
+                    !spillover.spot_hosts.contains(&host),
+                    "static worker-host {host} must not be listed in spot_hosts"
+                );
+            }
+            "spot" => {
+                assert!(
+                    !raw.contains_key("local_only"),
+                    "Spot worker {host} must omit local_only"
+                );
+                assert!(
+                    spillover.spot_hosts.contains(&host),
+                    "Spot worker-host {host} must be listed in spot_hosts"
+                );
+                registered_spot_hosts.push(host);
+            }
+            other => panic!("Unexpected worker_tier {other}"),
         }
     }
+    registered_spot_hosts.sort();
+    let mut expected_hosts = spillover.spot_hosts.clone();
+    expected_hosts.sort();
+    assert_eq!(registered_spot_hosts, expected_hosts);
+    assert!(
+        local_count >= 1,
+        "example must register a static local worker"
+    );
+
+    let fixture = make_end_to_end_fixture(Vec::new()).await?;
+    fixture.workers.set_spot_spillover_enabled(false).await?;
+    let (_local, mut rx_local) = add_worker(&fixture, "linux-local-1", "linux", "local", 1).await?;
+    let (_spot, mut rx_spot) = add_worker(&fixture, "az-spot-1", "linux", "spot", 8).await?;
+    let fill = upload_test_action(
+        &fixture.cas_store,
+        "example-fill",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _fill_stream = execute_with_baggage(&fixture, fill, Some("CppCompile")).await?;
+    drop(recv_start(&mut rx_local));
+    let overflow = upload_test_action(
+        &fixture.cas_store,
+        "example-overflow-test",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _overflow_stream = execute_with_baggage(&fixture, overflow, Some("TestRunner")).await?;
+    assert_empty(&mut rx_spot);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn forged_otel_baggage_cannot_grant_spot_eligibility() -> Result<(), Error> {
+    let fixture = make_end_to_end_fixture(Vec::new()).await?;
+    let (_local, mut rx_local) = add_worker(&fixture, "linux-local-1", "linux", "local", 1).await?;
+    let (_spot, mut rx_spot) = add_worker(&fixture, "az-spot-1", "linux", "spot", 8).await?;
+
+    let fill = upload_test_action(
+        &fixture.cas_store,
+        "forged-fill",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _fill_stream = execute_with_baggage(&fixture, fill, Some("CppCompile")).await?;
+    drop(recv_start(&mut rx_local));
+
+    let compile_meta = RequestMetadata {
+        action_mnemonic: "CppCompile".to_string(),
+        ..RequestMetadata::default()
+    };
+    let test_meta = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        ..RequestMetadata::default()
+    };
+
+    let cases: [(&str, Option<Vec<u8>>); 4] = [
+        ("missing-header", None),
+        ("corrupt-header", Some(vec![0xff, 0x00, 0xfe])),
+        ("padded-non-test-header", Some(compile_meta.encode_to_vec())),
+        ("non-test-header", Some(compile_meta.encode_to_vec())),
+    ];
+    for (name, header) in cases {
+        let digest =
+            upload_test_action(&fixture.cas_store, name, &[("OSFamily", "linux")], &[]).await?;
+        let _stream = execute_with_forged_baggage_and_header(
+            &fixture,
+            digest,
+            "TestRunner",
+            header.as_deref(),
+        )
+        .await?;
+        assert_empty(&mut rx_spot);
+    }
+
+    let authentic = upload_test_action(
+        &fixture.cas_store,
+        "authentic-linux-test",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _stream = execute_with_forged_baggage_and_header(
+        &fixture,
+        authentic,
+        "CppCompile",
+        Some(test_meta.encode_to_vec().as_slice()),
+    )
+    .await?;
+    drop(recv_start(&mut rx_spot));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn ineligible_joiner_cannot_inherit_spot_admission() -> Result<(), Error> {
+    let fixture = make_end_to_end_fixture(Vec::new()).await?;
+    let (_local, mut rx_local) = add_worker(&fixture, "linux-local-1", "linux", "local", 1).await?;
+    let (_spot, mut rx_spot) = add_worker(&fixture, "az-spot-1", "linux", "spot", 8).await?;
+
+    let fill = upload_test_action(
+        &fixture.cas_store,
+        "join-fill",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _fill_stream = execute_with_baggage(&fixture, fill, Some("CppCompile")).await?;
+    drop(recv_start(&mut rx_local));
+
+    // Eligible first, then ineligible join while executing on Spot: the compile
+    // must not attach to the Spot operation.
+    let shared_executing = upload_test_action(
+        &fixture.cas_store,
+        "join-while-executing",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _test_stream = execute_with_baggage(&fixture, shared_executing, Some("TestRunner")).await?;
+    drop(recv_start(&mut rx_spot));
+    let _compile_stream =
+        execute_with_baggage(&fixture, shared_executing, Some("CppCompile")).await?;
+    assert_empty(&mut rx_spot);
+
+    // Ineligible first, then eligible join while queued: the shared operation
+    // stays off Spot.
+    let shared_queued = upload_test_action(
+        &fixture.cas_store,
+        "join-while-queued",
+        &[("OSFamily", "linux")],
+        &[],
+    )
+    .await?;
+    let _compile_queued = execute_with_baggage(&fixture, shared_queued, Some("CppCompile")).await?;
+    let _test_queued = execute_with_baggage(&fixture, shared_queued, Some("TestRunner")).await?;
+    assert_empty(&mut rx_spot);
     Ok(())
 }

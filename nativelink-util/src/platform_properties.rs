@@ -52,6 +52,57 @@ pub const OS_FAMILY_LINUX: &str = "linux";
 /// Bazel `RequestMetadata.action_mnemonic` value for test execution spawns.
 pub const BAZEL_TEST_RUNNER_MNEMONIC: &str = "TestRunner";
 
+/// Whether raw action platform properties carry canonical scheduler-derived
+/// Spot eligibility without local or tier overrides.
+#[must_use]
+pub fn action_has_canonical_spot_eligibility(properties: &HashMap<String, String>) -> bool {
+    properties
+        .get(SPOT_ELIGIBLE_PROPERTY)
+        .is_some_and(|v| v == SPOT_ELIGIBLE_VALUE)
+        && properties
+            .get(OS_FAMILY_PROPERTY)
+            .is_some_and(|v| v == OS_FAMILY_LINUX)
+        && !properties.contains_key(LOCAL_ONLY_PROPERTY)
+        && !properties.contains_key(WORKER_TIER_PROPERTY)
+}
+
+/// Conservatively restrict a shared in-flight action's properties so an
+/// ineligible joiner cannot inherit Spot admission. Digest / AC keys are
+/// unchanged; only scheduler-internal routing properties move.
+#[must_use]
+pub fn restrict_joined_spot_admission(
+    existing: &HashMap<String, String>,
+    joiner: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = existing.clone();
+    if !action_has_canonical_spot_eligibility(joiner) {
+        merged.remove(SPOT_ELIGIBLE_PROPERTY);
+        if joiner
+            .get(LOCAL_ONLY_PROPERTY)
+            .is_some_and(|v| v == LOCAL_ONLY_VALUE)
+        {
+            merged.insert(
+                LOCAL_ONLY_PROPERTY.to_string(),
+                LOCAL_ONLY_VALUE.to_string(),
+            );
+        }
+    }
+    merged
+}
+
+/// An ineligible joiner cannot attach to an operation already executing
+/// with Spot eligibility (it may already be running on a Spot worker).
+#[must_use]
+pub fn joined_spot_admission_conflicts_with_executing(
+    existing: &HashMap<String, String>,
+    existing_is_executing: bool,
+    joiner: &HashMap<String, String>,
+) -> bool {
+    existing_is_executing
+        && action_has_canonical_spot_eligibility(existing)
+        && !action_has_canonical_spot_eligibility(joiner)
+}
+
 /// `PlatformProperties` helps manage the configuration of platform properties to
 /// keys and types. The scheduler uses these properties to decide what jobs
 /// can be assigned to different workers. For example, if a job states it needs

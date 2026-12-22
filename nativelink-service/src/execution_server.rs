@@ -53,7 +53,8 @@ use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_fo
 use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream_heartbeat};
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{
-    BAZEL_METADATA_KEY, request_metadata_from_baggage, request_metadata_to_baggage,
+    BAZEL_METADATA_KEY, BAZEL_REQUESTMETADATA_HEADER, context_with_trusted_request_metadata,
+    decode_request_metadata_proto, request_metadata_from_baggage,
 };
 use nativelink_util::platform_properties::{
     BAZEL_TEST_RUNNER_MNEMONIC, LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX,
@@ -63,7 +64,7 @@ use nativelink_util::platform_properties::{
 use nativelink_util::spawn;
 use nativelink_util::store_trait::{Store, StoreLike};
 use nativelink_util::task::JoinHandleDropGuard;
-use opentelemetry::{Context, KeyValue};
+use opentelemetry::Context;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
@@ -261,8 +262,6 @@ impl fmt::Debug for InstanceInfo {
     }
 }
 
-const BAZEL_REQUESTMETADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
-
 /// Sanitizes caller-supplied platform properties and derives scheduler-only
 /// Spot eligibility (`spot_eligible=1`) strictly when Bazel `RequestMetadata`
 /// reports `action_mnemonic == "TestRunner"` and `OSFamily == "linux"`.
@@ -344,10 +343,9 @@ impl InstanceInfo {
         if !self.buck2_invocation_isolation {
             return None;
         }
+        let metadata = Self::request_metadata()?;
         let context = Context::current();
         let baggage = context.baggage();
-        let metadata =
-            request_metadata_from_baggage(baggage.get(BAZEL_METADATA_KEY)?.as_str()).ok()?;
         if metadata.tool_invocation_id.is_empty()
             || !metadata
                 .tool_details
@@ -377,6 +375,7 @@ impl InstanceInfo {
         priority: i32,
         skip_cache_lookup: bool,
         digest_function: DigestHasherFunc,
+        request_metadata: Option<&RequestMetadata>,
     ) -> Result<ActionInfo, Error> {
         let command_digest = DigestInfo::try_from(
             action
@@ -407,7 +406,7 @@ impl InstanceInfo {
             }
         };
         let platform_properties =
-            build_sanitized_platform_properties(raw_properties, Self::request_metadata().as_ref());
+            build_sanitized_platform_properties(raw_properties, request_metadata);
 
         let action_key = ActionUniqueKey {
             execution_scope: self.execution_scope(),
@@ -719,6 +718,7 @@ impl ExecutionServer {
     async fn inner_execute(
         &self,
         request: ExecuteRequest,
+        request_metadata: Option<RequestMetadata>,
     ) -> Result<ExecuteOutcome<impl Stream<Item = Result<Operation, Status>> + Send + use<>>, Error>
     {
         let instance_name = request.instance_name;
@@ -823,6 +823,7 @@ impl ExecutionServer {
                     .digest_function
                     .try_into()
                     .err_tip(|| "Could not convert digest function in inner_execute()")?,
+                request_metadata.as_ref(),
             )
             .await?;
 
@@ -907,35 +908,25 @@ impl Execution for ExecutionServer {
     ) -> Result<Response<ExecuteStream>, Status> {
         let mut ctx = make_ctx_for_hash_func(grpc_request.get_ref().digest_function)
             .err_tip(|| "In ExecutionServer::execute")?;
-        if ctx.baggage().get(BAZEL_METADATA_KEY).is_none()
-            && let Some(raw) = grpc_request.metadata().get_bin(BAZEL_REQUESTMETADATA_HEADER)
-        {
-            match raw
-                .to_bytes()
-                .ok()
-                .and_then(|bytes| RequestMetadata::decode(bytes).ok())
-            {
-                Some(metadata) => {
-                    let mut baggage: Vec<KeyValue> = ctx
-                        .baggage()
-                        .iter()
-                        .map(|(k, (v, _))| KeyValue::new(k.clone(), v.clone()))
-                        .collect();
-                    baggage.push(KeyValue::new(
-                        BAZEL_METADATA_KEY,
-                        request_metadata_to_baggage(&metadata),
-                    ));
-                    ctx = ctx.with_baggage(baggage);
-                }
-                None => {
+        let request_metadata = grpc_request
+            .metadata()
+            .get_bin(BAZEL_REQUESTMETADATA_HEADER)
+            .and_then(|raw| raw.to_bytes().ok())
+            .and_then(|bytes| match decode_request_metadata_proto(&bytes) {
+                Ok(metadata) => Some(metadata),
+                Err(_) => {
                     debug!("Ignoring malformed RequestMetadata header on Execute");
+                    None
                 }
-            }
-        }
+            });
+        // Eligibility is derived only from the decoded header. Strip any
+        // inbound `bazel.metadata` baggage (including values extracted from
+        // HTTP `baggage` by OtlpLayer) and replace it with the header.
+        ctx = context_with_trusted_request_metadata(ctx, request_metadata.as_ref());
         let request = grpc_request.into_inner();
 
         let result = self
-            .inner_execute(request)
+            .inner_execute(request, request_metadata)
             .instrument(error_span!("execution_server_execute"))
             .with_context(ctx)
             .await

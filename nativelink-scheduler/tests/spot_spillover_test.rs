@@ -19,14 +19,17 @@ use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{
-    PropertyType, SchedulerSpec, SimpleSpec, SpotSpilloverSpec, WorkerAllocationStrategy,
+    MemoryEscalationSpec, PropertyType, ReservationHoldSpec, SchedulerSpec, SimpleSpec,
+    SpotSpilloverSpec, WorkerAllocationStrategy,
 };
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    StartExecute, UpdateForWorker, update_for_worker,
+    ActionResourceUsage, Reservation, ResourceOutcome, StartExecute, UpdateForWorker,
+    update_for_worker,
 };
 use nativelink_scheduler::admin::queued_demand;
+use nativelink_scheduler::api_worker_scheduler::DispatchPause;
 use nativelink_scheduler::default_scheduler_factory::{
     memory_awaited_action_db_factory, scheduler_factory,
 };
@@ -65,8 +68,15 @@ fn spillover_supported_properties() -> HashMap<String, PropertyType> {
 }
 
 fn make_spillover_fixture(spot_spillover: Option<SpotSpilloverSpec>) -> SpilloverFixture {
+    make_spillover_fixture_with(spot_spillover, |_| {})
+}
+
+fn make_spillover_fixture_with(
+    spot_spillover: Option<SpotSpilloverSpec>,
+    mutate: impl FnOnce(&mut SimpleSpec),
+) -> SpilloverFixture {
     MockClock::set_time(Duration::from_secs(BASE_TIME_S));
-    let spec = SimpleSpec {
+    let mut spec = SimpleSpec {
         supported_platform_properties: Some(spillover_supported_properties()),
         allocation_strategy: WorkerAllocationStrategy::LeastRecentlyUsed,
         client_action_timeout_s: 100_000,
@@ -77,6 +87,7 @@ fn make_spillover_fixture(spot_spillover: Option<SpotSpilloverSpec>) -> Spillove
         spot_spillover,
         ..SimpleSpec::default()
     };
+    mutate(&mut spec);
     let task_change_notify = Arc::new(Notify::new());
     let (scheduler, workers) = SimpleScheduler::new_with_callback(
         &spec,
@@ -903,6 +914,21 @@ async fn ambiguous_and_prefix_only_spot_configurations_fail_closed() -> Result<(
             }),
             ..SimpleSpec::default()
         },
+        // `worker-host` omitted from supported_platform_properties
+        SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([
+                ("cpu_count".to_string(), PropertyType::Minimum),
+                ("OSFamily".to_string(), PropertyType::Exact),
+                ("local_only".to_string(), PropertyType::Exact),
+                ("worker_tier".to_string(), PropertyType::Exact),
+            ])),
+            spot_spillover: Some(SpotSpilloverSpec {
+                enabled: false,
+                spot_hosts: vec!["az-spot-1".to_string()],
+                ..Default::default()
+            }),
+            ..SimpleSpec::default()
+        },
     ];
     for bad in bad_specs {
         let Err(err) = scheduler_factory(&SchedulerSpec::Simple(bad), &store_manager, None).await
@@ -1036,5 +1062,523 @@ async fn spot_worker_loss_and_timeout_requeue_to_local_or_surviving_spot() -> Re
         stage_of(test_on_spot2.as_ref()).await?,
         ActionStage::Completed(_)
     ));
+    Ok(())
+}
+
+async fn pause_between_selection_and_dispatch(quarantine: bool) -> Result<(), Error> {
+    let fixture = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: Vec::new(),
+        quarantine_on_connect: false,
+    }));
+    let (_local, mut rx_local) = add_local_linux_worker(&fixture, "linux-local-1", 1).await?;
+    let (_spot, mut rx_spot) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    let _fill = submit_action(&fixture, 1, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    drop(recv_start(&mut rx_local));
+
+    let pause = DispatchPause::new();
+    fixture
+        .scheduler
+        .set_dispatch_pause_for_test(Some(pause.clone()));
+    let hold = pause.hold().lock().await;
+    let selected = pause.selected().notified();
+    tokio::pin!(selected);
+    selected.as_mut().enable();
+    let submit_fut = submit_action(
+        &fixture,
+        2,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+        ],
+    );
+    tokio::pin!(submit_fut);
+    tokio::select! {
+        () = &mut selected => {}
+        _ = &mut submit_fut => panic!("submit finished before dispatch pause"),
+    }
+    if quarantine {
+        fixture
+            .workers
+            .set_spot_worker_quarantine("az-spot-1", true)
+            .await?;
+    } else {
+        fixture.workers.set_spot_spillover_enabled(false).await?;
+    }
+    drop(hold);
+    let listener = submit_fut.await?;
+    assert_empty(&mut rx_spot);
+    assert_eq!(stage_of(listener.as_ref()).await?, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn disable_between_selection_and_dispatch_does_not_send_run_action() -> Result<(), Error> {
+    pause_between_selection_and_dispatch(false).await
+}
+
+#[nativelink_test]
+async fn quarantine_between_selection_and_dispatch_does_not_send_run_action() -> Result<(), Error> {
+    pause_between_selection_and_dispatch(true).await
+}
+
+#[nativelink_test]
+async fn local_worker_missing_worker_host_cannot_register_or_steal_spot_probe() -> Result<(), Error>
+{
+    let fixture = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: vec!["az-spot-1".to_string()],
+        quarantine_on_connect: false,
+    }));
+    let err = register_worker_raw(
+        &fixture,
+        "linux-local-no-host",
+        &[
+            ("cpu_count", "8"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "local"),
+            ("local_only", "1"),
+        ],
+        8,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, Code::InvalidArgument);
+
+    let (_local, mut rx_local) = add_local_linux_worker(&fixture, "linux-local-1", 8).await?;
+    let (_spot, mut rx_spot) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    let probe = submit_action(
+        &fixture,
+        1,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+            ("worker-host", "az-spot-1"),
+        ],
+    )
+    .await?;
+    assert_empty(&mut rx_local);
+    drop(recv_start(&mut rx_spot));
+    assert_eq!(stage_of(probe.as_ref()).await?, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn quarantine_on_connect_covers_overlapping_replacement() -> Result<(), Error> {
+    let fixture = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: Vec::new(),
+        quarantine_on_connect: true,
+    }));
+    let (_local, mut rx_local) = add_local_linux_worker(&fixture, "linux-local-1", 1).await?;
+    let (_spot_original, mut rx_original) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    assert!(
+        fixture
+            .workers
+            .is_spot_worker_quarantined("az-spot-1")
+            .await
+    );
+
+    let (_spot_replacement, mut rx_replacement) = register_worker_raw(
+        &fixture,
+        "az-spot-1-replacement",
+        &[
+            ("cpu_count", "4"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "spot"),
+            ("worker-host", "az-spot-1"),
+        ],
+        4,
+    )
+    .await?;
+    assert!(
+        fixture
+            .workers
+            .is_spot_worker_quarantined("az-spot-1")
+            .await
+    );
+
+    let _fill = submit_action(&fixture, 1, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    drop(recv_start(&mut rx_local));
+    let overflow = submit_action(
+        &fixture,
+        2,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    assert_empty(&mut rx_original);
+    assert_empty(&mut rx_replacement);
+    assert_eq!(stage_of(overflow.as_ref()).await?, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn same_id_reconnect_stays_quarantined_and_admits_host_pinned_probe() -> Result<(), Error> {
+    let fixture = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: Vec::new(),
+        quarantine_on_connect: true,
+    }));
+    let (_local, mut rx_local) = add_local_linux_worker(&fixture, "linux-local-1", 1).await?;
+    let (spot_original, _rx_original) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    let _fill = submit_action(&fixture, 1, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    drop(recv_start(&mut rx_local));
+    fixture.workers.worker_disconnected(&spot_original).await?;
+    let (_spot_rejoin, mut rx_rejoin) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    assert!(
+        fixture
+            .workers
+            .is_spot_worker_quarantined("az-spot-1")
+            .await
+    );
+    let probe = submit_action(
+        &fixture,
+        3,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+            ("worker-host", "az-spot-1"),
+        ],
+    )
+    .await?;
+    drop(recv_start(&mut rx_rejoin));
+    assert_eq!(stage_of(probe.as_ref()).await?, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn same_id_reconnect_releases_holds_so_host_pinned_probe_can_run() -> Result<(), Error> {
+    let fixture = make_spillover_fixture_with(
+        Some(SpotSpilloverSpec {
+            enabled: true,
+            spot_hosts: vec!["az-spot-1".to_string()],
+            quarantined_hosts: Vec::new(),
+            quarantine_on_connect: true,
+        }),
+        |spec| {
+            spec.supported_platform_properties
+                .as_mut()
+                .unwrap()
+                .insert("memory_kb".to_string(), PropertyType::Minimum);
+            spec.reservation_hold = Some(ReservationHoldSpec {
+                hold_after_s: 1,
+                max_hold_s: 300,
+                max_held_workers: 1,
+            });
+        },
+    );
+    let (_local, mut rx_local) = register_worker_raw(
+        &fixture,
+        "linux-local-1-uuid",
+        &[
+            ("cpu_count", "1"),
+            ("memory_kb", "10000"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "local"),
+            ("local_only", "1"),
+            ("worker-host", "linux-local-1"),
+        ],
+        1,
+    )
+    .await?;
+    let (_spot, mut rx_spot) = register_worker_raw(
+        &fixture,
+        "az-spot-1-uuid",
+        &[
+            ("cpu_count", "4"),
+            ("memory_kb", "100000"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "spot"),
+            ("worker-host", "az-spot-1"),
+        ],
+        4,
+    )
+    .await?;
+    fixture
+        .workers
+        .set_spot_worker_quarantine("az-spot-1", false)
+        .await?;
+
+    let _fill = submit_action(
+        &fixture,
+        1,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "10000"),
+        ],
+    )
+    .await?;
+    drop(recv_start(&mut rx_local));
+    let _small1 = submit_action(
+        &fixture,
+        2,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "10000"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    let _small2 = submit_action(
+        &fixture,
+        3,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "10000"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    drop(recv_start(&mut rx_spot));
+    drop(recv_start(&mut rx_spot));
+    let _starved = submit_action(
+        &fixture,
+        4,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "95000"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    MockClock::advance(Duration::from_secs(2));
+    fixture.scheduler.do_try_match_for_test().await?;
+    let held: Vec<String> = fixture
+        .scheduler
+        .held_workers_for_test()
+        .await
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    assert_eq!(held, vec!["az-spot-1-uuid".to_string()]);
+
+    let (_spot_rejoin, mut rx_rejoin) = register_worker_raw(
+        &fixture,
+        "az-spot-1-uuid",
+        &[
+            ("cpu_count", "4"),
+            ("memory_kb", "100000"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "spot"),
+            ("worker-host", "az-spot-1"),
+        ],
+        4,
+    )
+    .await?;
+    assert!(
+        fixture
+            .workers
+            .is_spot_worker_quarantined("az-spot-1")
+            .await
+    );
+    assert!(fixture.scheduler.held_workers_for_test().await.is_empty());
+    let probe = submit_action(
+        &fixture,
+        5,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "1000"),
+            ("spot_eligible", "1"),
+            ("worker-host", "az-spot-1"),
+        ],
+    )
+    .await?;
+    drop(recv_start(&mut rx_rejoin));
+    assert_eq!(stage_of(probe.as_ref()).await?, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn quarantined_spot_memory_is_excluded_from_unpinned_escalation_ceiling() -> Result<(), Error>
+{
+    let fixture = make_spillover_fixture_with(
+        Some(SpotSpilloverSpec {
+            enabled: true,
+            spot_hosts: vec!["az-spot-1".to_string()],
+            quarantined_hosts: vec!["az-spot-1".to_string()],
+            quarantine_on_connect: false,
+        }),
+        |spec| {
+            spec.supported_platform_properties
+                .as_mut()
+                .unwrap()
+                .insert("memory_kb".to_string(), PropertyType::Minimum);
+            spec.memory_escalation = Some(MemoryEscalationSpec {
+                property: "memory_kb".to_string(),
+                percent: 200,
+                max_kb: 0,
+                ladder_kb: Vec::new(),
+                cpu_property: "cpu_count".to_string(),
+                max_steps: 8,
+                escalate_after_worker_losses: 2,
+            });
+            spec.max_job_retries = 5;
+        },
+    );
+    let (local, mut rx_local) = register_worker_raw(
+        &fixture,
+        "linux-local-1-uuid",
+        &[
+            ("cpu_count", "1"),
+            ("memory_kb", "1000000"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "local"),
+            ("local_only", "1"),
+            ("worker-host", "linux-local-1"),
+        ],
+        1,
+    )
+    .await?;
+    let (_spot, mut rx_spot) = register_worker_raw(
+        &fixture,
+        "az-spot-1-uuid",
+        &[
+            ("cpu_count", "16"),
+            ("memory_kb", "16000000"),
+            ("OSFamily", "linux"),
+            ("worker_tier", "spot"),
+            ("worker-host", "az-spot-1"),
+        ],
+        16,
+    )
+    .await?;
+
+    let listener = submit_action(
+        &fixture,
+        1,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("memory_kb", "1000000"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    let start = recv_start(&mut rx_local);
+    assert_empty(&mut rx_spot);
+
+    fixture
+        .workers
+        .record_action_resource_usage(
+            &local,
+            &OperationId::from(start.operation_id.clone()),
+            ActionResourceUsage {
+                peak_memory_kb: 1_200_000,
+                sampled: true,
+                outcome: ResourceOutcome::KilledMemory.into(),
+                enforced: true,
+                reserved: Some(Reservation {
+                    memory_kb: 1_000_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    fixture
+        .workers
+        .update_action(
+            &local,
+            &OperationId::from(start.operation_id.clone()),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                exit_code: 9,
+                error: Some(make_err!(
+                    Code::FailedPrecondition,
+                    "Action exceeded its memory reservation: reserved 1000000 KiB"
+                )),
+                ..ActionResult::default()
+            })),
+        )
+        .await?;
+    fixture.scheduler.do_try_match_for_test().await?;
+    assert_empty(&mut rx_spot);
+    assert_empty(&mut rx_local);
+    let stage = stage_of(listener.as_ref()).await?;
+    assert!(
+        matches!(stage, ActionStage::Completed(_)),
+        "kill at the local ceiling must complete rather than strand at a quarantined Spot size, got {stage:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn ineligible_join_downgrades_queued_operation_and_forks_executing_spot() -> Result<(), Error>
+{
+    let fixture = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: Vec::new(),
+        quarantine_on_connect: false,
+    }));
+
+    let queued_eligible = submit_action(
+        &fixture,
+        100,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    let queued_ineligible =
+        submit_action(&fixture, 100, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    let (_local, mut rx_local) = add_local_linux_worker(&fixture, "linux-local-1", 1).await?;
+    let (_spot, mut rx_spot) = add_spot_linux_worker(&fixture, "az-spot-1", 4).await?;
+    fixture.scheduler.do_try_match_for_test().await?;
+    drop(recv_start(&mut rx_local));
+    assert_empty(&mut rx_spot);
+    assert_eq!(
+        stage_of(queued_eligible.as_ref()).await?,
+        ActionStage::Executing
+    );
+    assert_eq!(
+        stage_of(queued_ineligible.as_ref()).await?,
+        ActionStage::Executing
+    );
+
+    let fixture2 = make_spillover_fixture(Some(SpotSpilloverSpec {
+        enabled: true,
+        spot_hosts: vec!["az-spot-1".to_string()],
+        quarantined_hosts: Vec::new(),
+        quarantine_on_connect: false,
+    }));
+    let (_local2, mut rx_local2) = add_local_linux_worker(&fixture2, "linux-local-1", 1).await?;
+    let (_spot2, mut rx_spot2) = add_spot_linux_worker(&fixture2, "az-spot-1", 4).await?;
+    let _fill2 = submit_action(&fixture2, 1, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    drop(recv_start(&mut rx_local2));
+    let executing = submit_action(
+        &fixture2,
+        200,
+        &[
+            ("OSFamily", "linux"),
+            ("cpu_count", "1"),
+            ("spot_eligible", "1"),
+        ],
+    )
+    .await?;
+    drop(recv_start(&mut rx_spot2));
+    assert_eq!(stage_of(executing.as_ref()).await?, ActionStage::Executing);
+    let forked =
+        submit_action(&fixture2, 200, &[("OSFamily", "linux"), ("cpu_count", "1")]).await?;
+    assert_empty(&mut rx_spot2);
+    assert_eq!(stage_of(forked.as_ref()).await?, ActionStage::Queued);
+    assert_eq!(stage_of(executing.as_ref()).await?, ActionStage::Executing);
     Ok(())
 }

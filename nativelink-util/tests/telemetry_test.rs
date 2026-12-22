@@ -28,7 +28,14 @@ use axum::{Router, middleware};
 use ginepro::{LoadBalancedChannel, LookupService, ServiceDefinition};
 use hyper::{Request, Response, StatusCode, Uri};
 use nativelink_macro::nativelink_test;
-use nativelink_util::telemetry::{ClientHeaders, NL_OTEL_ENDPOINT, maybe_load_balanced_channel};
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+use nativelink_util::origin_event::{
+    BAZEL_METADATA_KEY, BAZEL_REQUESTMETADATA_HEADER, decode_request_metadata_base64,
+    request_metadata_to_baggage,
+};
+use nativelink_util::telemetry::{
+    ClientHeaders, NL_OTEL_ENDPOINT, OtlpLayer, maybe_load_balanced_channel,
+};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::{Context, KeyValue, global};
@@ -108,7 +115,7 @@ fn demo_service(app_state: Arc<AppState>) -> Router {
         })
         .layer(
             ServiceBuilder::new()
-                .layer(nativelink_util::telemetry::OtlpLayer::new(false))
+                .layer(OtlpLayer::new(false))
                 .layer(middleware::from_fn_with_state(app_state, header_extract)),
         )
 }
@@ -187,6 +194,116 @@ async fn oltp_logs_with_headers() -> Result<(), Box<dyn core::error::Error>> {
     let client_header = client_headers.first().unwrap();
     assert_eq!(client_header.0.get("foo"), Some(&"bar".to_string()));
 
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CaptureBaggageMetadata {
+    captured: Arc<Mutex<Option<String>>>,
+}
+
+impl Service<Request<Body>> for CaptureBaggageMetadata {
+    type Response = Response<String>;
+    type Error = Infallible;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(&mut self, _: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<Body>) -> Self::Future {
+        // Read baggage when the future is polled so OtlpMiddleware's
+        // `with_context` is in effect. Reading in `call` itself would
+        // see the outer context.
+        let captured = self.captured.clone();
+        Box::pin(async move {
+            let value = Context::current()
+                .baggage()
+                .get(BAZEL_METADATA_KEY)
+                .map(|v| v.as_str().to_string());
+            *captured.lock().unwrap() = value;
+            Ok(Response::new(String::new()))
+        })
+    }
+}
+
+fn mnemonic_from_captured(captured: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    captured.lock().unwrap().as_ref().and_then(|encoded| {
+        decode_request_metadata_base64(encoded)
+            .ok()
+            .map(|metadata| metadata.action_mnemonic)
+    })
+}
+
+#[nativelink_test]
+async fn otlp_layer_strips_forged_bazel_metadata_baggage() -> Result<(), Box<dyn core::error::Error>>
+{
+    let captured = Arc::new(Mutex::new(None));
+    let mut svc =
+        ServiceBuilder::new()
+            .layer(OtlpLayer::new(false))
+            .service(CaptureBaggageMetadata {
+                captured: captured.clone(),
+            });
+
+    let forged = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        ..RequestMetadata::default()
+    };
+    let compile = RequestMetadata {
+        action_mnemonic: "CppCompile".to_string(),
+        ..RequestMetadata::default()
+    };
+    let authentic = RequestMetadata {
+        action_mnemonic: "TestRunner".to_string(),
+        target_id: "//pkg:real".to_string(),
+        ..RequestMetadata::default()
+    };
+    let compile_b64 = request_metadata_to_baggage(&compile);
+    let pad = (4 - compile_b64.len() % 4) % 4;
+    let compile_padded = format!("{compile_b64}{}", "=".repeat(pad));
+    let authentic_b64 = request_metadata_to_baggage(&authentic);
+    let authentic_pad = (4 - authentic_b64.len() % 4) % 4;
+    let authentic_padded = format!("{authentic_b64}{}", "=".repeat(authentic_pad));
+
+    let cases: [(&str, Option<&str>, Option<&str>); 5] = [
+        ("missing", None, None),
+        ("corrupt", Some("%%%not-base64%%%"), None),
+        (
+            "padded-non-test",
+            Some(compile_padded.as_str()),
+            Some("CppCompile"),
+        ),
+        ("non-test", Some(compile_b64.as_str()), Some("CppCompile")),
+        (
+            "padded-test",
+            Some(authentic_padded.as_str()),
+            Some("TestRunner"),
+        ),
+    ];
+    for (name, header, expected_mnemonic) in cases {
+        captured.lock().unwrap().take();
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/demo")
+            .header(
+                "baggage",
+                format!("bazel.metadata={}", request_metadata_to_baggage(&forged)),
+            )
+            .body(Body::empty())?;
+        if let Some(value) = header {
+            request
+                .headers_mut()
+                .insert(BAZEL_REQUESTMETADATA_HEADER, value.parse().unwrap());
+        }
+        let _response = svc.ready().await?.call(request).await?;
+        assert_eq!(
+            mnemonic_from_captured(&captured).as_deref(),
+            expected_mnemonic,
+            "case {name}"
+        );
+    }
     Ok(())
 }
 

@@ -60,9 +60,35 @@ use nativelink_util::platform_properties::{
     WORKER_HOST_PROPERTY, WORKER_TIER_LOCAL, WORKER_TIER_PROPERTY, WORKER_TIER_SPOT,
 };
 use nativelink_util::shutdown_guard::ShutdownGuard;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
+
+/// Test hook that pauses `worker_notify_run_action` after worker selection
+/// has released the scheduler mutex and before `RunAction` is sent.
+#[derive(Debug)]
+pub struct DispatchPause {
+    hold: TokioMutex<()>,
+    selected: Notify,
+}
+
+impl DispatchPause {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            hold: TokioMutex::new(()),
+            selected: Notify::new(),
+        })
+    }
+
+    pub fn selected(&self) -> &Notify {
+        &self.selected
+    }
+
+    pub fn hold(&self) -> &TokioMutex<()> {
+        &self.hold
+    }
+}
 
 /// The memory reservation an action was dispatched with, 0 without one.
 fn reservation_of(properties: &PlatformProperties, property: &str) -> u64 {
@@ -354,12 +380,18 @@ pub fn validate_spot_spillover_spec(
         ));
     }
     for exact_key in [WORKER_TIER_PROPERTY, WORKER_HOST_PROPERTY] {
-        if let Some(prop_type) = declared.get(exact_key)
-            && *prop_type != PropertyType::Exact
-        {
-            return Err(make_input_err!(
-                "spot_spillover requires '{exact_key}' to be 'exact' (or omitted for exact dynamic matching), got {prop_type:?}"
-            ));
+        match declared.get(exact_key) {
+            Some(PropertyType::Exact) => {}
+            Some(prop_type) => {
+                return Err(make_input_err!(
+                    "spot_spillover requires '{exact_key}' to be 'exact', got {prop_type:?}"
+                ));
+            }
+            None => {
+                return Err(make_input_err!(
+                    "spot_spillover requires '{exact_key}: exact' in supported_platform_properties"
+                ));
+            }
         }
     }
 
@@ -407,14 +439,7 @@ pub fn validate_spot_spillover_spec(
 /// Spot eligibility without local or tier overrides.
 #[must_use]
 pub fn is_canonical_spot_eligible(properties: &HashMap<String, String>) -> bool {
-    properties
-        .get(SPOT_ELIGIBLE_PROPERTY)
-        .is_some_and(|v| v == SPOT_ELIGIBLE_VALUE)
-        && properties
-            .get(OS_FAMILY_PROPERTY)
-            .is_some_and(|v| v == OS_FAMILY_LINUX)
-        && !properties.contains_key(LOCAL_ONLY_PROPERTY)
-        && !properties.contains_key(WORKER_TIER_PROPERTY)
+    nativelink_util::platform_properties::action_has_canonical_spot_eligibility(properties)
 }
 
 /// Whether typed action platform properties carry canonical scheduler-derived
@@ -1074,9 +1099,12 @@ impl ApiWorkerSchedulerImpl {
                         "Static local worker must declare '{LOCAL_ONLY_PROPERTY}={LOCAL_ONLY_VALUE}'"
                     ));
                 }
-                if let Some(h) = host
-                    && state.spot_hosts.contains(h)
-                {
+                let Some(h) = host else {
+                    return Err(make_input_err!(
+                        "Worker must declare an explicit non-empty '{WORKER_HOST_PROPERTY}' when spot_spillover is configured"
+                    ));
+                };
+                if state.spot_hosts.contains(h) {
                     return Err(make_input_err!(
                         "Worker '{WORKER_HOST_PROPERTY}={h}' is configured in spot_spillover.spot_hosts and cannot register with '{WORKER_TIER_PROPERTY}={WORKER_TIER_LOCAL}'"
                     ));
@@ -1265,23 +1293,27 @@ impl ApiWorkerSchedulerImpl {
         }
         self.static_verdicts.clear();
         if is_quarantined {
-            let held_workers_for_host: Vec<WorkerId> = self
-                .holds
-                .keys()
-                .filter(|worker_id| {
-                    self.workers.peek(*worker_id).is_some_and(|w| {
-                        string_property_of(&w.total_platform_properties, WORKER_HOST_PROPERTY)
-                            == Some(worker_host)
-                    })
-                })
-                .cloned()
-                .collect();
-            for worker_id in held_workers_for_host {
-                self.end_hold(&worker_id, "released");
-            }
+            self.release_holds_for_spot_host(worker_host);
         }
         self.capacity_changed();
         Ok(())
+    }
+
+    fn release_holds_for_spot_host(&mut self, worker_host: &str) {
+        let held_workers_for_host: Vec<WorkerId> = self
+            .holds
+            .keys()
+            .filter(|worker_id| {
+                self.workers.peek(*worker_id).is_some_and(|w| {
+                    string_property_of(&w.total_platform_properties, WORKER_HOST_PROPERTY)
+                        == Some(worker_host)
+                })
+            })
+            .cloned()
+            .collect();
+        for worker_id in held_workers_for_host {
+            self.end_hold(&worker_id, "released");
+        }
     }
 
     /// Adds a worker to the pool.
@@ -1295,19 +1327,14 @@ impl ApiWorkerSchedulerImpl {
                 .as_ref()
                 .is_some_and(|state| state.quarantine_on_connect)
         {
-            let host_already_connected = self.workers.iter().any(|(existing_id, existing)| {
-                existing_id != &worker_id
-                    && string_property_of(&existing.total_platform_properties, WORKER_HOST_PROPERTY)
-                        == Some(host.as_str())
-                    && string_property_of(&existing.total_platform_properties, WORKER_TIER_PROPERTY)
-                        == Some(WORKER_TIER_SPOT)
-            });
-            if !host_already_connected
-                && let Some(state) = &mut self.spot_spillover
-            {
+            // Any new WorkerId for a configured Spot host is quarantined,
+            // including a replacement VM that connects while the previous
+            // WorkerId is still in the worker_timeout overlap window.
+            if let Some(state) = &mut self.spot_spillover {
                 state.quarantined_hosts.insert(host.clone());
                 self.static_verdicts.clear();
             }
+            self.release_holds_for_spot_host(host);
         }
         let platform_properties = worker.platform_properties.clone();
         // A replacement is one out and one in, so the gauge only moves for a
@@ -2315,7 +2342,12 @@ impl ApiWorkerSchedulerImpl {
             .filter(|(_, worker)| {
                 match self.classify_worker_properties(&worker.total_platform_properties) {
                     Ok(WorkerTier::Local) => true,
-                    Ok(WorkerTier::Spot { .. }) => allow_spot,
+                    Ok(WorkerTier::Spot { host }) => {
+                        allow_spot
+                            && !self.spot_spillover.as_ref().is_some_and(|state| {
+                                state.quarantined_hosts.contains(&host)
+                            })
+                    }
                     Err(_) => false,
                 }
             })
@@ -2750,6 +2782,28 @@ impl ApiWorkerSchedulerImpl {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
+        if self.workers.peek(&worker_id).is_some_and(|worker| {
+            !self.worker_admits_action_on_tier(worker, &action_info.platform_properties, false)
+        }) {
+            info!(
+                ?worker_id,
+                %operation_id,
+                "Spot admission revoked between selection and dispatch; requeuing untried"
+            );
+            record_dispatch_requeue("spot_policy_revoked");
+            self.worker_change_notify.notify_one();
+            return self
+                .worker_state_manager
+                .update_operation(
+                    &operation_id,
+                    &worker_id,
+                    UpdateOperationType::UpdateWithDecline(Decline {
+                        reason: "spot_policy_revoked".to_string(),
+                    }),
+                )
+                .await
+                .err_tip(|| "requeuing a dispatch after Spot policy was revoked before RunAction");
+        }
         if let Some(worker) = self.workers.get_mut(&worker_id) {
             let notify_worker_result = worker
                 .notify_update(WorkerUpdate::RunAction(Box::new((
@@ -3229,6 +3283,11 @@ pub struct ApiWorkerScheduler {
 
     /// Woken when a worker joins or leaves this scheduler.
     local_fleet_change_notify: Arc<Notify>,
+
+    /// When set, `worker_notify_run_action` waits on this pause after
+    /// selection and before sending `RunAction`, so tests can disable or
+    /// quarantine in that window.
+    dispatch_pause: std::sync::Mutex<Option<Arc<DispatchPause>>>,
 }
 
 impl ApiWorkerScheduler {
@@ -3401,7 +3460,13 @@ impl ApiWorkerScheduler {
             local_fleet_change_notify,
             capacity_generation,
             scheduler_id,
+            dispatch_pause: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Install a test pause between worker selection and `RunAction`.
+    pub fn set_dispatch_pause_for_test(&self, pause: Option<Arc<DispatchPause>>) {
+        *self.dispatch_pause.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
 
     /// The id this scheduler publishes to its peers under.
@@ -3442,6 +3507,18 @@ impl ApiWorkerScheduler {
         self.metrics
             .actions_dispatched
             .fetch_add(1, Ordering::Relaxed);
+        let pause = self
+            .dispatch_pause
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(pause) = &pause {
+            pause.selected.notify_waiters();
+        }
+        let _paused = match pause.as_ref() {
+            Some(pause) => Some(pause.hold.lock().await),
+            None => None,
+        };
         let mut inner = self.inner.lock().await;
         inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)

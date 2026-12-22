@@ -1167,7 +1167,7 @@ where
     ) -> Result<Self::Subscriber, Error> {
         loop {
             // Check to see if the action is already known and subscribe if it is.
-            let mut awaited_action = self
+            let mut awaited_action = match self
                 .try_subscribe(
                     &client_operation_id,
                     &action_info.unique_qualifier,
@@ -1176,7 +1176,27 @@ where
                 )
                 .await
                 .err_tip(|| "In RedisAwaitedActionDb::add_action")?
-                .unwrap_or_else(|| {
+            {
+                Some(mut existing) => {
+                    if existing.reconcile_spot_join(&action_info) {
+                        tracing::debug!(
+                            "Subscribing to existing action {:?} for operation {client_operation_id}",
+                            action_info.digest()
+                        );
+                        existing
+                    } else {
+                        tracing::debug!(
+                            "Refusing Spot join for ineligible action {:?} operation {client_operation_id}",
+                            action_info.digest()
+                        );
+                        AwaitedAction::new(
+                            (self.operation_id_creator)(),
+                            AwaitedAction::uncacheable_join_action(&action_info),
+                            (self.now_fn)().now(),
+                        )
+                    }
+                }
+                None => {
                     tracing::debug!(
                         "Creating new action {:?} for operation {client_operation_id}",
                         action_info.digest()
@@ -1186,7 +1206,8 @@ where
                         action_info.clone(),
                         (self.now_fn)().now(),
                     )
-                });
+                }
+            };
 
             debug_assert!(
                 !awaited_action.state().stage.is_finished(),

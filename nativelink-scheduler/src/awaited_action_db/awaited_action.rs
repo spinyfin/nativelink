@@ -22,6 +22,9 @@ use nativelink_metric::{
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, OperationId, WorkerId,
 };
+use nativelink_util::platform_properties::{
+    joined_spot_admission_conflicts_with_executing, restrict_joined_spot_admission,
+};
 use nativelink_util::origin_event::{
     BAZEL_METADATA_KEY, OriginMetadata, request_metadata_from_baggage,
 };
@@ -302,6 +305,44 @@ impl AwaitedAction {
     /// key and identity stay: the action is the same one, asking for more.
     pub(crate) fn set_action_info(&mut self, action_info: Arc<ActionInfo>) {
         self.action_info = action_info;
+    }
+
+    /// Conservatively restrict this operation's Spot admission when `joiner`
+    /// subscribes. Returns `false` when the joiner must not share an
+    /// already-executing Spot-eligible operation.
+    pub(crate) fn reconcile_spot_join(&mut self, joiner: &ActionInfo) -> bool {
+        let existing_is_executing = matches!(self.state.stage, ActionStage::Executing);
+        if joined_spot_admission_conflicts_with_executing(
+            &self.action_info.platform_properties,
+            existing_is_executing,
+            &joiner.platform_properties,
+        ) {
+            return false;
+        }
+        let restricted = restrict_joined_spot_admission(
+            &self.action_info.platform_properties,
+            &joiner.platform_properties,
+        );
+        if restricted != self.action_info.platform_properties {
+            let mut info = (*self.action_info).clone();
+            info.platform_properties = restricted;
+            self.action_info = Arc::new(info);
+        }
+        true
+    }
+
+    /// Force a cacheable action into an uncacheable qualifier so it can be
+    /// scheduled independently of an incompatible in-flight operation.
+    #[must_use]
+    pub(crate) fn uncacheable_join_action(action_info: &ActionInfo) -> Arc<ActionInfo> {
+        let mut info = action_info.clone();
+        if let nativelink_util::action_messages::ActionUniqueQualifier::Cacheable(key) =
+            info.unique_qualifier
+        {
+            info.unique_qualifier =
+                nativelink_util::action_messages::ActionUniqueQualifier::Uncacheable(key);
+        }
+        Arc::new(info)
     }
 
     pub(crate) fn set_client_operation_id(&mut self, client_operation_id: OperationId) {

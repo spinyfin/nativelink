@@ -355,6 +355,12 @@ impl core::fmt::Debug for OperationIdFn {
     }
 }
 
+enum SubscribeResult<I: InstantWrapper, NowFn: Fn() -> I> {
+    Joined(MemoryAwaitedActionSubscriber<I, NowFn>),
+    Missing,
+    IncompatibleSpot,
+}
+
 impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbImpl<I, NowFn> {
     async fn get_awaited_action_by_id(
         &self,
@@ -742,16 +748,19 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         let subscription_result = self
             .try_subscribe(
                 &client_operation_id,
-                &action_info.unique_qualifier,
+                &action_info,
                 action_info.priority,
             )
             .await
             .err_tip(|| "In AwaitedActionDb::subscribe_or_add_action");
-        match subscription_result {
+        let action_info = match subscription_result {
             Err(err) => return Err(err),
-            Ok(Some(subscription)) => return Ok(subscription),
-            Ok(None) => { /* Add item to queue. */ }
-        }
+            Ok(SubscribeResult::Joined(subscription)) => return Ok(subscription),
+            Ok(SubscribeResult::Missing) => action_info,
+            Ok(SubscribeResult::IncompatibleSpot) => {
+                AwaitedAction::uncacheable_join_action(&action_info)
+            }
+        };
 
         let maybe_unique_key = match &action_info.unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => Some(unique_key.clone()),
@@ -826,19 +835,21 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     async fn try_subscribe(
         &mut self,
         client_operation_id: &OperationId,
-        unique_qualifier: &ActionUniqueQualifier,
+        action_info: &ActionInfo,
         // TODO(palfrey) To simplify the scheduler 2024 refactor, we
         // removed the ability to upgrade priorities of actions.
         // we should add priority upgrades back in.
         _priority: i32,
-    ) -> Result<Option<MemoryAwaitedActionSubscriber<I, NowFn>>, Error> {
-        let unique_key = match unique_qualifier {
+    ) -> Result<SubscribeResult<I, NowFn>, Error> {
+        let unique_key = match &action_info.unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => unique_key,
-            ActionUniqueQualifier::Uncacheable(_unique_key) => return Ok(None),
+            ActionUniqueQualifier::Uncacheable(_unique_key) => {
+                return Ok(SubscribeResult::Missing);
+            }
         };
 
         let Some(operation_id) = self.action_info_hash_key_to_awaited_action.get(unique_key) else {
-            return Ok(None); // Not currently running.
+            return Ok(SubscribeResult::Missing);
         };
 
         let Some(tx) = self.operation_id_to_awaited_action.get(operation_id) else {
@@ -853,6 +864,29 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             "Tried to subscribe to a completed action but it already finished. This should never happen. {:?}",
             tx.borrow()
         );
+
+        let mut restricted = false;
+        let compatible = {
+            let existing = tx.borrow();
+            let existing_is_executing = matches!(existing.state().stage, ActionStage::Executing);
+            if nativelink_util::platform_properties::joined_spot_admission_conflicts_with_executing(
+                &existing.action_info().platform_properties,
+                existing_is_executing,
+                &action_info.platform_properties,
+            ) {
+                false
+            } else {
+                let next = nativelink_util::platform_properties::restrict_joined_spot_admission(
+                    &existing.action_info().platform_properties,
+                    &action_info.platform_properties,
+                );
+                restricted = next != existing.action_info().platform_properties;
+                true
+            }
+        };
+        if !compatible {
+            return Ok(SubscribeResult::IncompatibleSpot);
+        }
 
         let maybe_connected_clients = self
             .connected_clients_for_operation_id
@@ -872,7 +906,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         // operation timing out due to async behavior.
         tx.send_if_modified(|awaited_action| {
             awaited_action.update_client_keep_alive((self.now_fn)().now());
-            false
+            let _ = awaited_action.reconcile_spot_join(action_info);
+            restricted
         });
         let subscription = tx.subscribe();
 
@@ -886,12 +921,14 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             )
             .await;
 
-        Ok(Some(MemoryAwaitedActionSubscriber::new_with_client(
-            subscription,
-            client_operation_id.clone(),
-            self.action_event_tx.clone(),
-            self.now_fn.clone(),
-        )))
+        Ok(SubscribeResult::Joined(
+            MemoryAwaitedActionSubscriber::new_with_client(
+                subscription,
+                client_operation_id.clone(),
+                self.action_event_tx.clone(),
+                self.now_fn.clone(),
+            ),
+        ))
     }
 }
 

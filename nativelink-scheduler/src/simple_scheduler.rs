@@ -429,6 +429,15 @@ impl SimpleScheduler {
         self.do_try_match(true).await
     }
 
+    /// Pause `RunAction` after worker selection so tests can disable or
+    /// quarantine in that window.
+    pub fn set_dispatch_pause_for_test(
+        &self,
+        pause: Option<Arc<crate::api_worker_scheduler::DispatchPause>>,
+    ) {
+        self.worker_scheduler.set_dispatch_pause_for_test(pause);
+    }
+
     /// A pass as production runs it between logging intervals: cached
     /// verdicts are used rather than recomputed.
     pub async fn do_try_match_quietly_for_test(&self) -> Result<(), Error> {
