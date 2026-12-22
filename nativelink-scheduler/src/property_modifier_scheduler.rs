@@ -25,6 +25,7 @@ use nativelink_util::action_messages::{ActionInfo, OperationId};
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
+use nativelink_util::platform_properties::{SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE};
 use parking_lot::Mutex;
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
@@ -97,6 +98,10 @@ impl PropertyModifierScheduler {
         client_operation_id: OperationId,
         mut action_info: Arc<ActionInfo>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
+        let was_spot_eligible = action_info
+            .platform_properties
+            .get(SPOT_ELIGIBLE_PROPERTY)
+            .is_some_and(|value| value == SPOT_ELIGIBLE_VALUE);
         let action_info_mut = Arc::make_mut(&mut action_info);
         for modification in &self.modifications {
             match modification {
@@ -130,6 +135,19 @@ impl PropertyModifierScheduler {
                     }
                 }
             }
+        }
+        // Property modifiers may narrow/remove scheduler-derived Spot
+        // eligibility, never grant it to an uncertified action or leave a
+        // non-canonical value behind.
+        if !was_spot_eligible
+            || action_info_mut
+                .platform_properties
+                .get(SPOT_ELIGIBLE_PROPERTY)
+                .is_some_and(|value| value != SPOT_ELIGIBLE_VALUE)
+        {
+            action_info_mut
+                .platform_properties
+                .remove(SPOT_ELIGIBLE_PROPERTY);
         }
         self.scheduler
             .as_ref()

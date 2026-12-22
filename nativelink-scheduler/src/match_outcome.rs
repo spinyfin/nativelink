@@ -19,7 +19,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nativelink_util::action_messages::WorkerId;
-use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::platform_properties::{
+    PlatformProperties, PlatformPropertyValue, SPOT_ELIGIBLE_PROPERTY,
+};
 
 /// How many distinct worker values are named for one unsatisfied property.
 const MAX_OFFERED_VALUES: usize = 8;
@@ -171,6 +173,9 @@ impl From<&PlatformProperties> for PropertyShape {
             .properties
             .iter()
             .filter_map(|(name, value)| match value {
+                PlatformPropertyValue::Ignore(v) if name == SPOT_ELIGIBLE_PROPERTY => {
+                    Some((name.clone(), PlatformPropertyValue::Unknown(v.clone())))
+                }
                 PlatformPropertyValue::Ignore(_) => None,
                 PlatformPropertyValue::Priority(_) => {
                     Some((name.clone(), PlatformPropertyValue::Priority(String::new())))

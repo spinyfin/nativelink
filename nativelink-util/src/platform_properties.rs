@@ -23,6 +23,35 @@ use nativelink_proto::build::bazel::remote::execution::v2::platform::Property as
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+/// Scheduler-internal property derived strictly from Bazel `RequestMetadata`
+/// (`action_mnemonic == "TestRunner"`) and `OSFamily=linux` in
+/// `ExecutionServer::build_action_info`. Never trusted from caller platform
+/// properties, configuration rewrites, or worker advertisements.
+pub const SPOT_ELIGIBLE_PROPERTY: &str = "spot_eligible";
+pub const SPOT_ELIGIBLE_VALUE: &str = "1";
+
+/// Exact property advertised with value `"1"` on static workers only so
+/// non-eligible work (and all work when spillover is disabled in config)
+/// never matches Spot workers.
+pub const LOCAL_ONLY_PROPERTY: &str = "local_only";
+pub const LOCAL_ONLY_VALUE: &str = "1";
+
+/// Explicit worker tier classification property (`"local"` or `"spot"`).
+pub const WORKER_TIER_PROPERTY: &str = "worker_tier";
+pub const WORKER_TIER_LOCAL: &str = "local";
+pub const WORKER_TIER_SPOT: &str = "spot";
+
+/// Explicit configured worker host identity property (for example
+/// `"az-spot-1"` or `"az-spot-2"`).
+pub const WORKER_HOST_PROPERTY: &str = "worker-host";
+
+/// Operating-system family platform property (`"linux"` or `"macos"`).
+pub const OS_FAMILY_PROPERTY: &str = "OSFamily";
+pub const OS_FAMILY_LINUX: &str = "linux";
+
+/// Bazel `RequestMetadata.action_mnemonic` value for test execution spawns.
+pub const BAZEL_TEST_RUNNER_MNEMONIC: &str = "TestRunner";
+
 /// `PlatformProperties` helps manage the configuration of platform properties to
 /// keys and types. The scheduler uses these properties to decide what jobs
 /// can be assigned to different workers. For example, if a job states it needs

@@ -612,47 +612,120 @@ pub async fn build_server(
                         },
                     ),
                 );
+            let spillover_worker_schedulers = worker_schedulers.clone();
+            let quarantine_worker_schedulers = worker_schedulers.clone();
             svc = svc.nest_service(
                 path,
-                admin_router.route(
-                    "/scheduler/{instance_name}/set_drain_worker/{worker_id}/{is_draining}",
-                    axum::routing::post(
-                        move |params: axum::extract::Path<(String, String, String)>| async move {
-                            let (instance_name, worker_id, is_draining) = params.0;
-                            (async move {
-                                let is_draining = match is_draining.as_str() {
+                admin_router
+                    .route(
+                        "/scheduler/{instance_name}/set_drain_worker/{worker_id}/{is_draining}",
+                        axum::routing::post(
+                            move |params: axum::extract::Path<(String, String, String)>| async move {
+                                let (instance_name, worker_id, is_draining) = params.0;
+                                (async move {
+                                    let is_draining = match is_draining.as_str() {
+                                        "0" => false,
+                                        "1" => true,
+                                        _ => {
+                                            return Err(make_err!(
+                                                Code::Internal,
+                                                "{} is neither 0 nor 1",
+                                                is_draining
+                                            ));
+                                        }
+                                    };
+                                    worker_schedulers
+                                        .get(&instance_name)
+                                        .err_tip(|| {
+                                            format!(
+                                                "Can not get an instance with the name of '{instance_name}'",
+                                            )
+                                        })?
+                                        .clone()
+                                        .set_drain_worker(&worker_id.clone().into(), is_draining)
+                                        .await?;
+                                    Ok::<_, Error>(format!("Draining worker {worker_id}"))
+                                })
+                                .await
+                                .map_err(|e| {
+                                    Err::<String, _>((
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        format!("Error: {e:?}"),
+                                    ))
+                                })
+                            },
+                        ),
+                    )
+                    .route(
+                        "/scheduler/{instance_name}/set_spot_spillover/{is_enabled}",
+                        axum::routing::post(
+                            move |params: axum::extract::Path<(String, String)>| async move {
+                                let (instance_name, is_enabled) = params.0;
+                                let enabled = match is_enabled.as_str() {
                                     "0" => false,
                                     "1" => true,
                                     _ => {
-                                        return Err(make_err!(
-                                            Code::Internal,
-                                            "{} is neither 0 nor 1",
-                                            is_draining
+                                        return Err((
+                                            StatusCode::BAD_REQUEST,
+                                            format!("{is_enabled} is neither 0 nor 1"),
                                         ));
                                     }
                                 };
-                                worker_schedulers
-                                    .get(&instance_name)
-                                    .err_tip(|| {
+                                let Some(scheduler) =
+                                    spillover_worker_schedulers.get(&instance_name).cloned()
+                                else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!("No scheduler named '{instance_name}'"),
+                                    ));
+                                };
+                                scheduler
+                                    .set_spot_spillover_enabled(enabled)
+                                    .await
+                                    .map(|()| format!("Spot spillover enabled={enabled}"))
+                                    .map_err(|e| {
+                                        (StatusCode::BAD_REQUEST, format!("Error: {e:?}"))
+                                    })
+                            },
+                        ),
+                    )
+                    .route(
+                        "/scheduler/{instance_name}/set_spot_quarantine/{worker_host}/{is_quarantined}",
+                        axum::routing::post(
+                            move |params: axum::extract::Path<(String, String, String)>| async move {
+                                let (instance_name, worker_host, is_quarantined) = params.0;
+                                let quarantined = match is_quarantined.as_str() {
+                                    "0" => false,
+                                    "1" => true,
+                                    _ => {
+                                        return Err((
+                                            StatusCode::BAD_REQUEST,
+                                            format!("{is_quarantined} is neither 0 nor 1"),
+                                        ));
+                                    }
+                                };
+                                let Some(scheduler) =
+                                    quarantine_worker_schedulers.get(&instance_name).cloned()
+                                else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!("No scheduler named '{instance_name}'"),
+                                    ));
+                                };
+                                scheduler
+                                    .set_spot_worker_quarantine(&worker_host, quarantined)
+                                    .await
+                                    .map(|()| {
                                         format!(
-                                            "Can not get an instance with the name of '{instance_name}'",
+                                            "Spot worker host {worker_host} quarantined={quarantined}"
                                         )
-                                    })?
-                                    .clone()
-                                    .set_drain_worker(&worker_id.clone().into(), is_draining)
-                                    .await?;
-                                Ok::<_, Error>(format!("Draining worker {worker_id}"))
-                            })
-                            .await
-                            .map_err(|e| {
-                                Err::<String, _>((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    format!("Error: {e:?}"),
-                                ))
-                            })
-                        },
+                                    })
+                                    .map_err(|e| {
+                                        (StatusCode::BAD_REQUEST, format!("Error: {e:?}"))
+                                    })
+                            },
+                        ),
                     ),
-                ),
             );
         }
 
@@ -1230,5 +1303,90 @@ mod tests {
         drain.await.unwrap();
         assert!(std::path::Path::new(&format!("{}/content.index", spec.temp_path)).exists());
         Ok(())
+    }
+
+    #[nativelink_test]
+    async fn admin_spot_spillover_and_quarantine_endpoints_toggle_live_state() -> Result<(), Error>
+    {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [],
+                schedulers: [
+                    {{
+                        name: "MAIN_SCHEDULER",
+                        simple: {{
+                            supported_platform_properties: {{
+                                cpu_count: "minimum",
+                                OSFamily: "exact",
+                                local_only: "exact",
+                                worker_tier: "exact",
+                                "worker-host": "exact",
+                            }},
+                            spot_spillover: {{
+                                enabled: false,
+                                spot_hosts: ["az-spot-1", "az-spot-2"],
+                                quarantined_hosts: ["az-spot-1"],
+                            }},
+                        }},
+                    }},
+                ],
+                servers: [
+                    {{
+                        name: "admin_server",
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                        services: {{ admin: {{}}, health: {{}} }},
+                    }},
+                ],
+            }}"#
+        ))
+        .unwrap();
+        let server = build_server(config, shutdown_tx, shutdown_rx, scheduler_shutdown_tx).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+
+        let run_checks = async {
+            let base = format!("http://127.0.0.1:{port}/admin/scheduler/MAIN_SCHEDULER");
+            let enable = client
+                .post(format!("{base}/set_spot_spillover/1"))
+                .send()
+                .await?;
+            assert_eq!(enable.status(), 200);
+            let disable = client
+                .post(format!("{base}/set_spot_spillover/0"))
+                .send()
+                .await?;
+            assert_eq!(disable.status(), 200);
+            let bad_bool = client
+                .post(format!("{base}/set_spot_spillover/2"))
+                .send()
+                .await?;
+            assert_eq!(bad_bool.status(), 400);
+
+            let release = client
+                .post(format!("{base}/set_spot_quarantine/az-spot-1/0"))
+                .send()
+                .await?;
+            assert_eq!(release.status(), 200);
+            let quarantine = client
+                .post(format!("{base}/set_spot_quarantine/az-spot-1/1"))
+                .send()
+                .await?;
+            assert_eq!(quarantine.status(), 200);
+            let unknown_host = client
+                .post(format!("{base}/set_spot_quarantine/az-spot-9/1"))
+                .send()
+                .await?;
+            assert_eq!(unknown_host.status(), 400);
+            Ok::<(), Error>(())
+        };
+
+        select! {
+            result = try_join_all(server.root_futures) => result.map(|_| ()),
+            result = run_checks => result,
+        }
     }
 }

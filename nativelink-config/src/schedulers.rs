@@ -19,9 +19,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::serde_utils::{
-    convert_data_size_with_shellexpand, convert_duration_with_shellexpand,
-    convert_duration_with_shellexpand_and_negative, convert_numeric_with_shellexpand,
-    convert_optional_numeric_with_shellexpand, convert_string_with_shellexpand,
+    convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
+    convert_duration_with_shellexpand, convert_duration_with_shellexpand_and_negative,
+    convert_numeric_with_shellexpand, convert_optional_numeric_with_shellexpand,
+    convert_string_with_shellexpand, convert_vec_string_with_shellexpand,
 };
 use crate::stores::{GrpcEndpoint, Retry, StoreRefName};
 
@@ -410,6 +411,14 @@ pub struct SimpleSpec {
     /// Default: unset (off)
     #[serde(default)]
     pub worker_outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
+
+    /// Opt-in spillover of eligible Linux `TestRunner` actions onto configured
+    /// Spot workers only after eligible local workers have no capacity left.
+    /// When unset, existing scheduler behavior is unchanged and any worker
+    /// attempting to register with `worker_tier=spot` is rejected.
+    /// Default: unset (off)
+    #[serde(default)]
+    pub spot_spillover: Option<SpotSpilloverSpec>,
 
     /// The storage backend to use for the scheduler.
     /// Default: memory
@@ -810,6 +819,51 @@ const fn default_tripwire_failure_percent() -> usize {
 
 const fn default_tripwire_max_drained_percent() -> usize {
     20
+}
+
+/// Opt-in policy for spilling eligible Linux `TestRunner` actions onto Spot
+/// workers only when static local workers are saturated.
+///
+/// Requires `supported_platform_properties` to declare `OSFamily: "exact"` and
+/// `local_only: "exact"`. Static workers advertise `worker_tier: "local"` and
+/// `local_only: "1"`; Spot workers advertise `worker_tier: "spot"`,
+/// `OSFamily: "linux"`, an explicit `worker-host` listed in `spot_hosts`, and
+/// must omit `local_only`. Prefix matching is never used, and ambiguous worker
+/// or scheduler configurations fail closed.
+#[derive(Deserialize, Serialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct SpotSpilloverSpec {
+    /// Whether Spot spillover is active. Supports shell environment variable
+    /// expansion (for example `"${NL_SPOT_SPILLOVER_ENABLED:-false}"`) and can
+    /// also be toggled live through the admin API runtime off switch. When
+    /// `false`, connected Spot workers remain registered for inspection but
+    /// receive no actions (neither overflow work nor probes).
+    /// Default: false
+    #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
+    pub enabled: bool,
+
+    /// Explicit allowlist of configured `worker-host` identities permitted to
+    /// register with `worker_tier: "spot"` (for example
+    /// `["az-spot-1", "az-spot-2"]`).
+    #[serde(default, deserialize_with = "convert_vec_string_with_shellexpand")]
+    pub spot_hosts: Vec<String>,
+
+    /// Explicit `worker-host` identities from `spot_hosts` that start in
+    /// quarantine. A quarantined Spot host blocks ordinary spillover work until
+    /// explicitly released, admitting only an eligible Linux `TestRunner`
+    /// action with an exact `worker-host` pin to that host.
+    /// Default: empty
+    #[serde(default, deserialize_with = "convert_vec_string_with_shellexpand")]
+    pub quarantined_hosts: Vec<String>,
+
+    /// Automatically place a Spot `worker-host` into quarantine whenever it
+    /// connects with no already-registered connection for that host (such as
+    /// initial boot or replacement after Spot preemption), requiring a passing
+    /// host-pinned probe and explicit release before ordinary spillover resumes.
+    /// Default: false
+    #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
+    pub quarantine_on_connect: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default, Clone, Copy)]

@@ -26,7 +26,8 @@ use async_lock::Mutex;
 use futures::{StreamExt, future};
 use lru::LruCache;
 use nativelink_config::schedulers::{
-    MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
+    MemoryEscalationSpec, PropertyType, ReservationHoldSpec, SpotSpilloverSpec,
+    WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{
@@ -53,7 +54,11 @@ use nativelink_util::operation_state_manager::{
     Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::get_node_id;
-use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::platform_properties::{
+    LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX, OS_FAMILY_PROPERTY,
+    PlatformProperties, PlatformPropertyValue, SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE,
+    WORKER_HOST_PROPERTY, WORKER_TIER_LOCAL, WORKER_TIER_PROPERTY, WORKER_TIER_SPOT,
+};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use tokio::sync::{Notify, mpsc};
 use tonic::async_trait;
@@ -321,6 +326,169 @@ fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
 /// How many property shapes `static_verdicts` holds before it is emptied.
 const MAX_STATIC_VERDICTS: usize = 4096;
 
+/// Validates `SpotSpilloverSpec` together with the scheduler's declared
+/// `supported_platform_properties`. Ambiguous or incomplete Spot contracts
+/// fail closed.
+pub fn validate_spot_spillover_spec(
+    spec: &SpotSpilloverSpec,
+    supported_properties: Option<&HashMap<String, PropertyType>>,
+) -> Result<(), Error> {
+    let Some(declared) = supported_properties else {
+        return Err(make_input_err!(
+            "spot_spillover requires supported_platform_properties with '{OS_FAMILY_PROPERTY}: exact' and '{LOCAL_ONLY_PROPERTY}: exact'"
+        ));
+    };
+    if declared.get(OS_FAMILY_PROPERTY) != Some(&PropertyType::Exact) {
+        return Err(make_input_err!(
+            "spot_spillover requires '{OS_FAMILY_PROPERTY}' to be declared as 'exact' in supported_platform_properties"
+        ));
+    }
+    if declared.get(LOCAL_ONLY_PROPERTY) != Some(&PropertyType::Exact) {
+        return Err(make_input_err!(
+            "spot_spillover requires '{LOCAL_ONLY_PROPERTY}' to be declared as 'exact' in supported_platform_properties"
+        ));
+    }
+    if declared.contains_key(SPOT_ELIGIBLE_PROPERTY) {
+        return Err(make_input_err!(
+            "spot_spillover forbids declaring scheduler-internal '{SPOT_ELIGIBLE_PROPERTY}' in supported_platform_properties"
+        ));
+    }
+    for exact_key in [WORKER_TIER_PROPERTY, WORKER_HOST_PROPERTY] {
+        if let Some(prop_type) = declared.get(exact_key)
+            && *prop_type != PropertyType::Exact
+        {
+            return Err(make_input_err!(
+                "spot_spillover requires '{exact_key}' to be 'exact' (or omitted for exact dynamic matching), got {prop_type:?}"
+            ));
+        }
+    }
+
+    let mut seen_hosts = HashSet::with_capacity(spec.spot_hosts.len());
+    for host in &spec.spot_hosts {
+        if host.is_empty() || host.trim() != host {
+            return Err(make_input_err!(
+                "spot_spillover.spot_hosts entries must be non-empty without surrounding whitespace, got {host:?}"
+            ));
+        }
+        if !seen_hosts.insert(host.as_str()) {
+            return Err(make_input_err!(
+                "spot_spillover.spot_hosts contains duplicate host '{host}'"
+            ));
+        }
+    }
+    if spec.enabled && seen_hosts.is_empty() {
+        return Err(make_input_err!(
+            "spot_spillover.spot_hosts must list at least one explicit Spot worker-host when spot_spillover.enabled is true"
+        ));
+    }
+
+    let mut seen_quarantined = HashSet::with_capacity(spec.quarantined_hosts.len());
+    for host in &spec.quarantined_hosts {
+        if host.is_empty() || host.trim() != host {
+            return Err(make_input_err!(
+                "spot_spillover.quarantined_hosts entries must be non-empty without surrounding whitespace, got {host:?}"
+            ));
+        }
+        if !seen_hosts.contains(host.as_str()) {
+            return Err(make_input_err!(
+                "spot_spillover.quarantined_hosts entry '{host}' is not listed in spot_spillover.spot_hosts"
+            ));
+        }
+        if !seen_quarantined.insert(host.as_str()) {
+            return Err(make_input_err!(
+                "spot_spillover.quarantined_hosts contains duplicate host '{host}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether raw action platform properties carry canonical scheduler-derived
+/// Spot eligibility without local or tier overrides.
+#[must_use]
+pub fn is_canonical_spot_eligible(properties: &HashMap<String, String>) -> bool {
+    properties
+        .get(SPOT_ELIGIBLE_PROPERTY)
+        .is_some_and(|v| v == SPOT_ELIGIBLE_VALUE)
+        && properties
+            .get(OS_FAMILY_PROPERTY)
+            .is_some_and(|v| v == OS_FAMILY_LINUX)
+        && !properties.contains_key(LOCAL_ONLY_PROPERTY)
+        && !properties.contains_key(WORKER_TIER_PROPERTY)
+}
+
+/// Whether typed action platform properties carry canonical scheduler-derived
+/// Spot eligibility without local or tier overrides.
+fn is_typed_spot_eligible(properties: &PlatformProperties) -> bool {
+    properties
+        .properties
+        .get(SPOT_ELIGIBLE_PROPERTY)
+        .is_some_and(|v| v.as_str() == SPOT_ELIGIBLE_VALUE)
+        && properties
+            .properties
+            .get(OS_FAMILY_PROPERTY)
+            .is_some_and(|v| v.as_str() == OS_FAMILY_LINUX)
+        && !properties.properties.contains_key(LOCAL_ONLY_PROPERTY)
+        && !properties.properties.contains_key(WORKER_TIER_PROPERTY)
+}
+
+fn string_property_of<'a>(properties: &'a PlatformProperties, name: &str) -> Option<&'a str> {
+    match properties.properties.get(name)? {
+        PlatformPropertyValue::Exact(v)
+        | PlatformPropertyValue::Priority(v)
+        | PlatformPropertyValue::Ignore(v)
+        | PlatformPropertyValue::Unknown(v) => Some(v.as_str()),
+        PlatformPropertyValue::Minimum(_) => None,
+    }
+}
+
+fn exact_pinned_host_of(properties: &PlatformProperties) -> Option<&str> {
+    match properties.properties.get(WORKER_HOST_PROPERTY)? {
+        PlatformPropertyValue::Exact(v) | PlatformPropertyValue::Unknown(v) if !v.is_empty() => {
+            Some(v.as_str())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkerTier {
+    Local,
+    Spot { host: String },
+}
+
+#[derive(Debug, Clone)]
+struct SpotSpilloverState {
+    enabled: bool,
+    spot_hosts: HashSet<String>,
+    quarantined_hosts: HashSet<String>,
+    quarantine_on_connect: bool,
+    /// Populated when a caller constructs `SimpleScheduler` directly (bypassing
+    /// `simple_scheduler_factory`) with an ambiguous `SpotSpilloverSpec`, so
+    /// Spot registration and matching still fail closed.
+    config_error: Option<String>,
+}
+
+impl SpotSpilloverState {
+    fn from_spec(
+        spec: &SpotSpilloverSpec,
+        known_properties: &HashMap<String, PropertyType>,
+    ) -> Self {
+        let config_error =
+            validate_spot_spillover_spec(spec, Some(known_properties)).err().map(|e| {
+                warn!(error = %e, "Ambiguous spot_spillover configuration; failing closed");
+                e.message_string()
+            });
+        Self {
+            enabled: config_error.is_none() && spec.enabled,
+            spot_hosts: spec.spot_hosts.iter().cloned().collect(),
+            quarantined_hosts: spec.quarantined_hosts.iter().cloned().collect(),
+            quarantine_on_connect: spec.quarantine_on_connect,
+            config_error,
+        }
+    }
+}
+
 use uuid::Uuid;
 
 /// Metrics for tracking scheduler performance.
@@ -582,6 +750,9 @@ struct ApiWorkerSchedulerImpl {
     reservation_hold: Option<ReservationHoldSpec>,
     /// When a worker's own attempt outcomes drain it; unset means never.
     outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
+    /// Opt-in Spot test spillover state and live runtime off switch /
+    /// quarantine registry; `None` preserves existing configurations.
+    spot_spillover: Option<SpotSpilloverState>,
     /// Where attempt-ended origin events go; unset publishes none.
     attempt_events: Option<mpsc::Sender<OriginEvent>>,
     /// Attempts whose result the state manager refused, by operation, for
@@ -835,10 +1006,309 @@ impl ApiWorkerSchedulerImpl {
         Ok(())
     }
 
+    /// Validates and classifies a worker's advertised total platform properties
+    /// into `WorkerTier::Local` or `WorkerTier::Spot`, failing closed on any
+    /// ambiguous or contradictory Spot configuration. Prefix matching on
+    /// `WorkerId` or `worker-host` is never used.
+    fn classify_worker_properties(&self, props: &PlatformProperties) -> Result<WorkerTier, Error> {
+        if (self.spot_spillover.is_some()
+            || props.properties.contains_key(WORKER_TIER_PROPERTY)
+            || props.properties.contains_key(LOCAL_ONLY_PROPERTY))
+            && props.properties.contains_key(SPOT_ELIGIBLE_PROPERTY)
+        {
+            return Err(make_input_err!(
+                "Worker must not advertise scheduler-only property '{SPOT_ELIGIBLE_PROPERTY}'"
+            ));
+        }
+
+        let Some(state) = &self.spot_spillover else {
+            // Existing configurations: workers without `worker_tier` (or with
+            // `worker_tier=local` and valid/absent `local_only=1`) behave
+            // unchanged; any `worker_tier=spot` or unknown tier fails closed.
+            if let Some(local_only_val) = props.properties.get(LOCAL_ONLY_PROPERTY)
+                && !matches!(
+                    local_only_val,
+                    PlatformPropertyValue::Exact(v)
+                        | PlatformPropertyValue::Priority(v)
+                        | PlatformPropertyValue::Ignore(v)
+                        | PlatformPropertyValue::Unknown(v)
+                        if v == LOCAL_ONLY_VALUE
+                )
+            {
+                return Err(make_input_err!(
+                    "Worker advertised invalid '{LOCAL_ONLY_PROPERTY}'; expected exact '{LOCAL_ONLY_VALUE}'"
+                ));
+            }
+            return match props.properties.get(WORKER_TIER_PROPERTY) {
+                None => Ok(WorkerTier::Local),
+                Some(_) => match string_property_of(props, WORKER_TIER_PROPERTY) {
+                    Some(WORKER_TIER_LOCAL) => Ok(WorkerTier::Local),
+                    Some(WORKER_TIER_SPOT) => Err(make_input_err!(
+                        "Spot worker cannot register when spot_spillover is not configured"
+                    )),
+                    other => Err(make_input_err!(
+                        "Invalid '{WORKER_TIER_PROPERTY}' value {other:?}; expected '{WORKER_TIER_LOCAL}'"
+                    )),
+                },
+            };
+        };
+
+        if let Some(config_err) = &state.config_error {
+            return Err(make_input_err!(
+                "Ambiguous spot_spillover scheduler configuration: {config_err}"
+            ));
+        }
+
+        let tier = string_property_of(props, WORKER_TIER_PROPERTY).ok_or_else(|| {
+            make_input_err!(
+                "Worker must declare explicit '{WORKER_TIER_PROPERTY}' ('{WORKER_TIER_LOCAL}' or '{WORKER_TIER_SPOT}') when spot_spillover is configured"
+            )
+        })?;
+        let host = string_property_of(props, WORKER_HOST_PROPERTY)
+            .filter(|h| !h.is_empty() && h.trim() == *h);
+
+        match tier {
+            WORKER_TIER_LOCAL => {
+                if string_property_of(props, LOCAL_ONLY_PROPERTY) != Some(LOCAL_ONLY_VALUE) {
+                    return Err(make_input_err!(
+                        "Static local worker must declare '{LOCAL_ONLY_PROPERTY}={LOCAL_ONLY_VALUE}'"
+                    ));
+                }
+                if let Some(h) = host
+                    && state.spot_hosts.contains(h)
+                {
+                    return Err(make_input_err!(
+                        "Worker '{WORKER_HOST_PROPERTY}={h}' is configured in spot_spillover.spot_hosts and cannot register with '{WORKER_TIER_PROPERTY}={WORKER_TIER_LOCAL}'"
+                    ));
+                }
+                Ok(WorkerTier::Local)
+            }
+            WORKER_TIER_SPOT => {
+                let Some(h) = host else {
+                    return Err(make_input_err!(
+                        "Spot worker must declare an explicit non-empty '{WORKER_HOST_PROPERTY}'"
+                    ));
+                };
+                if !state.spot_hosts.contains(h) {
+                    return Err(make_input_err!(
+                        "Spot worker '{WORKER_HOST_PROPERTY}={h}' is not listed in spot_spillover.spot_hosts"
+                    ));
+                }
+                if props.properties.contains_key(LOCAL_ONLY_PROPERTY) {
+                    return Err(make_input_err!(
+                        "Spot worker '{h}' must not declare '{LOCAL_ONLY_PROPERTY}'"
+                    ));
+                }
+                if string_property_of(props, OS_FAMILY_PROPERTY) != Some(OS_FAMILY_LINUX) {
+                    return Err(make_input_err!(
+                        "Spot worker '{h}' must declare '{OS_FAMILY_PROPERTY}={OS_FAMILY_LINUX}'"
+                    ));
+                }
+                Ok(WorkerTier::Spot {
+                    host: h.to_string(),
+                })
+            }
+            other => Err(make_input_err!(
+                "Invalid '{WORKER_TIER_PROPERTY}={other}'; expected '{WORKER_TIER_LOCAL}' or '{WORKER_TIER_SPOT}'"
+            )),
+        }
+    }
+
+    fn spot_spillover_is_active(&self) -> bool {
+        self.spot_spillover.as_ref().is_some_and(|state| {
+            state.enabled && state.config_error.is_none() && !state.spot_hosts.is_empty()
+        })
+    }
+
+    fn is_worker_quarantined(&self, worker: &Worker) -> bool {
+        let Some(state) = &self.spot_spillover else {
+            return false;
+        };
+        match self.classify_worker_properties(&worker.total_platform_properties) {
+            Ok(WorkerTier::Spot { host }) => state.quarantined_hosts.contains(&host),
+            _ => false,
+        }
+    }
+
+    /// Whether a worker with `worker_totals` is permitted by tier, Spot
+    /// isolation, runtime off switch, and quarantine policy to execute an
+    /// action with `action_properties`.
+    fn totals_admit_action_on_tier(
+        &self,
+        worker_totals: &PlatformProperties,
+        action_properties: &PlatformProperties,
+        full_worker_logging: bool,
+    ) -> bool {
+        match self.classify_worker_properties(worker_totals) {
+            Ok(WorkerTier::Local) => true,
+            Ok(WorkerTier::Spot { host }) => {
+                if !self.spot_spillover_is_active() {
+                    if full_worker_logging {
+                        info!("Spot worker '{host}' excluded: spot_spillover is disabled");
+                    }
+                    return false;
+                }
+                if !is_typed_spot_eligible(action_properties) {
+                    if full_worker_logging {
+                        info!(
+                            "Spot worker '{host}' excluded: action lacks scheduler-derived Spot eligibility"
+                        );
+                    }
+                    return false;
+                }
+                let quarantined = self
+                    .spot_spillover
+                    .as_ref()
+                    .is_some_and(|state| state.quarantined_hosts.contains(&host));
+                if quarantined && exact_pinned_host_of(action_properties) != Some(host.as_str()) {
+                    if full_worker_logging {
+                        info!(
+                            "Spot worker '{host}' is quarantined: blocking action without exact '{WORKER_HOST_PROPERTY}={host}' probe pin"
+                        );
+                    }
+                    return false;
+                }
+                true
+            }
+            Err(err) => {
+                if full_worker_logging {
+                    warn!(error = %err, "Blocking worker with ambiguous Spot/tier configuration");
+                }
+                false
+            }
+        }
+    }
+
+    fn worker_admits_action_on_tier(
+        &self,
+        worker: &Worker,
+        action_properties: &PlatformProperties,
+        full_worker_logging: bool,
+    ) -> bool {
+        self.totals_admit_action_on_tier(
+            &worker.total_platform_properties,
+            action_properties,
+            full_worker_logging,
+        )
+    }
+
+    fn set_spot_spillover_enabled(&mut self, enabled: bool) -> Result<(), Error> {
+        let Some(state) = &mut self.spot_spillover else {
+            return Err(make_input_err!(
+                "spot_spillover is not configured on this scheduler"
+            ));
+        };
+        if let Some(config_err) = &state.config_error {
+            return Err(make_input_err!(
+                "Cannot modify ambiguous spot_spillover configuration: {config_err}"
+            ));
+        }
+        if enabled && state.spot_hosts.is_empty() {
+            return Err(make_input_err!(
+                "Cannot enable spot_spillover when spot_hosts is empty"
+            ));
+        }
+        if state.enabled == enabled {
+            return Ok(());
+        }
+        state.enabled = enabled;
+        self.static_verdicts.clear();
+        if !enabled {
+            let held_spot_workers: Vec<WorkerId> = self
+                .holds
+                .keys()
+                .filter(|worker_id| {
+                    self.workers.peek(*worker_id).is_some_and(|w| {
+                        matches!(
+                            self.classify_worker_properties(&w.total_platform_properties),
+                            Ok(WorkerTier::Spot { .. })
+                        )
+                    })
+                })
+                .cloned()
+                .collect();
+            for worker_id in held_spot_workers {
+                self.end_hold(&worker_id, "released");
+            }
+        }
+        self.capacity_changed();
+        Ok(())
+    }
+
+    fn set_spot_worker_quarantine(
+        &mut self,
+        worker_host: &str,
+        is_quarantined: bool,
+    ) -> Result<(), Error> {
+        let Some(state) = &mut self.spot_spillover else {
+            return Err(make_input_err!(
+                "spot_spillover is not configured on this scheduler"
+            ));
+        };
+        if let Some(config_err) = &state.config_error {
+            return Err(make_input_err!(
+                "Cannot modify quarantine on ambiguous spot_spillover configuration: {config_err}"
+            ));
+        }
+        if !state.spot_hosts.contains(worker_host) {
+            return Err(make_input_err!(
+                "'{worker_host}' is not listed in spot_spillover.spot_hosts"
+            ));
+        }
+        let changed = if is_quarantined {
+            state.quarantined_hosts.insert(worker_host.to_string())
+        } else {
+            state.quarantined_hosts.remove(worker_host)
+        };
+        if !changed {
+            return Ok(());
+        }
+        self.static_verdicts.clear();
+        if is_quarantined {
+            let held_workers_for_host: Vec<WorkerId> = self
+                .holds
+                .keys()
+                .filter(|worker_id| {
+                    self.workers.peek(*worker_id).is_some_and(|w| {
+                        string_property_of(&w.total_platform_properties, WORKER_HOST_PROPERTY)
+                            == Some(worker_host)
+                    })
+                })
+                .cloned()
+                .collect();
+            for worker_id in held_workers_for_host {
+                self.end_hold(&worker_id, "released");
+            }
+        }
+        self.capacity_changed();
+        Ok(())
+    }
+
     /// Adds a worker to the pool.
     /// Note: This function will not do any task matching.
     fn add_worker(&mut self, worker: Worker) -> Result<(), Error> {
+        let tier = self.classify_worker_properties(&worker.total_platform_properties)?;
         let worker_id = worker.id.clone();
+        if let WorkerTier::Spot { ref host } = tier
+            && self
+                .spot_spillover
+                .as_ref()
+                .is_some_and(|state| state.quarantine_on_connect)
+        {
+            let host_already_connected = self.workers.iter().any(|(existing_id, existing)| {
+                existing_id != &worker_id
+                    && string_property_of(&existing.total_platform_properties, WORKER_HOST_PROPERTY)
+                        == Some(host.as_str())
+                    && string_property_of(&existing.total_platform_properties, WORKER_TIER_PROPERTY)
+                        == Some(WORKER_TIER_SPOT)
+            });
+            if !host_already_connected
+                && let Some(state) = &mut self.spot_spillover
+            {
+                state.quarantined_hosts.insert(host.clone());
+                self.static_verdicts.clear();
+            }
+        }
         let platform_properties = worker.platform_properties.clone();
         // A replacement is one out and one in, so the gauge only moves for a
         // genuinely new worker.
@@ -1178,6 +1648,7 @@ impl ApiWorkerSchedulerImpl {
         for (_, worker) in self.workers.iter() {
             if worker.is_draining
                 || worker.running_action_infos.is_empty()
+                || !self.worker_admits_action_on_tier(worker, platform_properties, false)
                 || !platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
             {
                 continue;
@@ -1203,7 +1674,8 @@ impl ApiWorkerSchedulerImpl {
         platform_properties: &PlatformProperties,
     ) -> bool {
         let fits_here = self.workers.iter().any(|(_, worker)| {
-            platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
+            self.worker_admits_action_on_tier(worker, platform_properties, false)
+                && platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
         });
         if !fits_here {
             return false;
@@ -1215,9 +1687,10 @@ impl ApiWorkerSchedulerImpl {
             .peer_schedulers
             .iter()
             .filter(|peer| {
-                peer.workers
-                    .iter()
-                    .any(|totals| platform_properties.is_satisfied_by(totals, false))
+                peer.workers.iter().any(|totals| {
+                    self.totals_admit_action_on_tier(totals, platform_properties, false)
+                        && platform_properties.is_satisfied_by(totals, false)
+                })
             })
             .map(|peer| peer.scheduler_id.as_str())
             .collect();
@@ -1265,7 +1738,8 @@ impl ApiWorkerSchedulerImpl {
             .iter()
             .filter(|(worker_id, worker)| !worker.is_draining && !holds.contains_key(*worker_id))
             .filter(|(_, worker)| {
-                platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
+                self.worker_admits_action_on_tier(worker, platform_properties, false)
+                    && platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
             })
             // A worker that declined this much while idle is not offered
             // it again until it reports that much free; a hold on it would
@@ -1407,8 +1881,9 @@ impl ApiWorkerSchedulerImpl {
         // are checked here against what each candidate registered with.
         let satisfiable = candidates.iter().any(|worker_id| {
             self.workers.peek(worker_id).is_some_and(|w| {
-                platform_properties
-                    .is_satisfied_by(&w.total_platform_properties, full_worker_logging)
+                self.worker_admits_action_on_tier(w, platform_properties, full_worker_logging)
+                    && platform_properties
+                        .is_satisfied_by(&w.total_platform_properties, full_worker_logging)
             })
         });
         if satisfiable {
@@ -1418,17 +1893,24 @@ impl ApiWorkerSchedulerImpl {
         // worker has room, and this scheduler cannot see how busy it is.
         // While the peers are unknown, any of them might have one.
         let peer_fleet = self.peer_fleet.as_deref()?;
-        if peer_fleet
-            .iter()
-            .any(|totals| platform_properties.is_satisfied_by(totals, false))
-        {
+        if peer_fleet.iter().any(|totals| {
+            self.totals_admit_action_on_tier(totals, platform_properties, false)
+                && platform_properties.is_satisfied_by(totals, false)
+        }) {
             return None;
         }
         let fleet: Vec<_> = self
             .workers
             .iter()
+            .filter(|(_, w)| self.worker_admits_action_on_tier(w, platform_properties, false))
             .map(|(_, w)| &w.total_platform_properties)
-            .chain(peer_fleet.iter())
+            .chain(
+                peer_fleet
+                    .iter()
+                    .filter(|totals| {
+                        self.totals_admit_action_on_tier(totals, platform_properties, false)
+                    }),
+            )
             .collect();
         Some(Arc::new(explain_unsatisfiable(platform_properties, &fleet)))
     }
@@ -1545,11 +2027,56 @@ impl ApiWorkerSchedulerImpl {
         full_worker_logging: bool,
         asking: Option<&ActionUniqueQualifier>,
     ) -> Option<WorkerId> {
+        // Always favor eligible local-tier workers with sufficient resources
+        // before considering Spot-tier spillover workers, preserving the
+        // configured allocation strategy (including LRU) within each tier.
+        self.pick_available_worker_in_tier(
+            platform_properties,
+            candidates,
+            full_worker_logging,
+            asking,
+            true,
+        )
+        .or_else(|| {
+            if !self.spot_spillover_is_active() {
+                return None;
+            }
+            self.pick_available_worker_in_tier(
+                platform_properties,
+                candidates,
+                full_worker_logging,
+                asking,
+                false,
+            )
+        })
+    }
+
+    fn pick_available_worker_in_tier(
+        &self,
+        platform_properties: &PlatformProperties,
+        candidates: &HashSet<WorkerId>,
+        full_worker_logging: bool,
+        asking: Option<&ActionUniqueQualifier>,
+        local_tier: bool,
+    ) -> Option<WorkerId> {
         // Check function for availability AND dynamic Minimum property verification.
         // The index only does presence checks for Minimum properties since their
         // values change dynamically as jobs are assigned to workers.
         let needed_kb = self.live_memory_veto_kb(platform_properties);
         let worker_matches = |(worker_id, w): &(&WorkerId, &Worker)| -> bool {
+            let is_local = match self.classify_worker_properties(&w.total_platform_properties) {
+                Ok(WorkerTier::Local) => true,
+                Ok(WorkerTier::Spot { .. }) => false,
+                Err(_) => return false,
+            };
+            if is_local != local_tier {
+                return false;
+            }
+            if !local_tier
+                && !self.worker_admits_action_on_tier(w, platform_properties, full_worker_logging)
+            {
+                return false;
+            }
             if !w.can_accept_work() {
                 if full_worker_logging {
                     info!(
@@ -1766,7 +2293,12 @@ impl ApiWorkerSchedulerImpl {
     /// and that worker's whole CPU under `cpu_property` (`None` when the
     /// property is empty or the worker does not advertise it). Reserving
     /// both is what runs an action alone there.
-    fn fleet_largest_worker(&self, property: &str, cpu_property: &str) -> (u64, Option<u64>) {
+    fn fleet_largest_worker(
+        &self,
+        property: &str,
+        cpu_property: &str,
+        allow_spot: bool,
+    ) -> (u64, Option<u64>) {
         let minimum = |worker: &Worker, name: &str| match worker
             .total_platform_properties
             .properties
@@ -1780,6 +2312,13 @@ impl ApiWorkerSchedulerImpl {
         self.workers
             .iter()
             .filter(|(_, worker)| !worker.is_draining)
+            .filter(|(_, worker)| {
+                match self.classify_worker_properties(&worker.total_platform_properties) {
+                    Ok(WorkerTier::Local) => true,
+                    Ok(WorkerTier::Spot { .. }) => allow_spot,
+                    Err(_) => false,
+                }
+            })
             .filter_map(|(_, worker)| {
                 minimum(worker, property).map(|memory_kb| {
                     let cpu = if cpu_property.is_empty() {
@@ -1910,7 +2449,9 @@ impl ApiWorkerSchedulerImpl {
         // asked for: a kill sampled well past its reservation would
         // otherwise be given a size it was just observed to exceed.
         let base_kb = reserved_kb.max(usage.peak_memory_kb);
-        let fleet = self.fleet_largest_worker(&policy.property, &policy.cpu_property);
+        let allow_spot = self.spot_spillover_is_active()
+            && is_typed_spot_eligible(&pending.action_info.platform_properties);
+        let fleet = self.fleet_largest_worker(&policy.property, &policy.cpu_property, allow_spot);
         let (value, cpu, ceiling_kb) = match next_reservation(
             policy,
             &pending.action_info.platform_properties,
@@ -2562,10 +3103,13 @@ impl ApiWorkerSchedulerImpl {
         // The fleet's ceiling with the lost worker still in it: the pool
         // that lost it brings up its like, and an action escalated past
         // what remains would otherwise be capped by one worker's absence.
-        let fleet = self
-            .memory_escalation
-            .as_ref()
-            .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
+        let fleets = self.memory_escalation.as_ref().map(|policy| {
+            (
+                self.fleet_largest_worker(&policy.property, &policy.cpu_property, false),
+                self.fleet_largest_worker(&policy.property, &policy.cpu_property, true),
+            )
+        });
+        let spot_active = self.spot_spillover_is_active();
         if let Some(mut worker) = self.remove_worker(worker_id) {
             // Log every eviction here rather than in each caller, so a worker
             // can never leave the pool unexplained. Without this, a worker that
@@ -2596,6 +3140,9 @@ impl ApiWorkerSchedulerImpl {
                     | WorkerDisconnectReason::Error
             ) && !worker.is_draining;
             for (operation_id, pending) in worker.running_action_infos.drain() {
+                let allow_spot =
+                    spot_active && is_typed_spot_eligible(&pending.action_info.platform_properties);
+                let fleet = fleets.map(|(local, all)| if allow_spot { all } else { local });
                 let update = UpdateOperationType::UpdateWithDisconnect(
                     fleet
                         .filter(|_| memory_plausible)
@@ -2749,6 +3296,49 @@ impl ApiWorkerScheduler {
         record_ttl: Duration,
         scheduler_id: String,
     ) -> Arc<Self> {
+        Self::new_with_spot_spillover(
+            worker_state_manager,
+            platform_property_manager,
+            allocation_strategy,
+            live_memory_veto,
+            memory_escalation,
+            reservation_hold,
+            outcome_tripwire,
+            None,
+            worker_change_notify,
+            worker_timeout_s,
+            unacknowledged_kill_timeout_s,
+            dispatch_ack_timeout_s,
+            worker_registry,
+            maybe_origin_event_tx,
+            resource_sketch,
+            has_peers,
+            record_ttl,
+            scheduler_id,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_spot_spillover(
+        worker_state_manager: Arc<dyn WorkerStateManager>,
+        platform_property_manager: Arc<PlatformPropertyManager>,
+        allocation_strategy: WorkerAllocationStrategy,
+        live_memory_veto: Option<String>,
+        memory_escalation: Option<MemoryEscalationSpec>,
+        reservation_hold: Option<ReservationHoldSpec>,
+        outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
+        spot_spillover: Option<SpotSpilloverSpec>,
+        worker_change_notify: Arc<Notify>,
+        worker_timeout_s: u64,
+        unacknowledged_kill_timeout_s: u64,
+        dispatch_ack_timeout_s: u64,
+        worker_registry: SharedWorkerRegistry,
+        maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
+        resource_sketch: Option<Arc<ResourceSketch>>,
+        has_peers: bool,
+        record_ttl: Duration,
+        scheduler_id: String,
+    ) -> Arc<Self> {
         debug_assert!(
             !record_ttl.is_zero(),
             "record_ttl must be non-zero; a zero TTL degenerates the census warm-up/staleness checks"
@@ -2757,6 +3347,9 @@ impl ApiWorkerScheduler {
             reservation_hold.is_none_or(|hold| hold.hold_after_s > 0 && hold.max_hold_s > 0),
             "reservation_hold.hold_after_s and max_hold_s must be above zero; the factory refuses them"
         );
+        let spot_spillover_state = spot_spillover.as_ref().map(|spec| {
+            SpotSpilloverState::from_spec(spec, platform_property_manager.get_known_properties())
+        });
         let local_fleet_change_notify = Arc::new(Notify::new());
         let capacity_generation = Arc::new(AtomicU64::new(0));
         let memory_property = memory_escalation
@@ -2771,6 +3364,7 @@ impl ApiWorkerScheduler {
                 memory_escalation,
                 reservation_hold,
                 outcome_tripwire,
+                spot_spillover: spot_spillover_state,
                 attempt_events: maybe_origin_event_tx.clone(),
                 lost_results: LostResults::default(),
                 holds: HashMap::new(),
@@ -3519,6 +4113,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 max_inflight_tasks: worker.max_inflight_tasks,
                 is_paused: worker.is_paused,
                 is_draining: worker.is_draining,
+                is_quarantined: inner.is_worker_quarantined(worker),
                 last_update_timestamp: worker.last_update_timestamp,
                 platform_properties: as_strings(&worker.total_platform_properties),
                 available_platform_properties: as_strings(&worker.platform_properties),
@@ -3530,6 +4125,33 @@ impl WorkerScheduler for ApiWorkerScheduler {
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {
         let mut inner = self.inner.lock().await;
         inner.set_drain_worker(worker_id, is_draining)
+    }
+
+    async fn set_spot_spillover_enabled(&self, enabled: bool) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        inner.set_spot_spillover_enabled(enabled)
+    }
+
+    async fn spot_spillover_enabled(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.spot_spillover_is_active()
+    }
+
+    async fn set_spot_worker_quarantine(
+        &self,
+        worker_host: &str,
+        is_quarantined: bool,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        inner.set_spot_worker_quarantine(worker_host, is_quarantined)
+    }
+
+    async fn is_spot_worker_quarantined(&self, worker_host: &str) -> bool {
+        let inner = self.inner.lock().await;
+        inner
+            .spot_spillover
+            .as_ref()
+            .is_some_and(|state| state.quarantined_hosts.contains(worker_host))
     }
 
     async fn kill_revoked_operations(&self) -> Result<(), Error> {
