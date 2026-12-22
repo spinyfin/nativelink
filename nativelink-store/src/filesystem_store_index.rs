@@ -57,7 +57,7 @@ const FINGERPRINT_SUBDIRS: [&str; 5] = [
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DirFingerprint {
+pub(crate) struct DirFingerprint {
     exists: u8,
     dev: u64,
     ino: u64,
@@ -141,7 +141,9 @@ impl DirFingerprint {
     }
 }
 
-fn capture_content_fingerprints(content_path: &str) -> Result<[DirFingerprint; 5], std::io::Error> {
+pub(crate) fn capture_content_fingerprints(
+    content_path: &str,
+) -> Result<[DirFingerprint; 5], std::io::Error> {
     let mut out = [DirFingerprint::default(); 5];
     for (idx, sub) in FINGERPRINT_SUBDIRS.iter().enumerate() {
         let dir = if sub.is_empty() {
@@ -447,6 +449,7 @@ pub(crate) fn write_persisted_index_sync(
     block_size: u64,
     next_generation: u64,
     entries_mru_to_lru: Vec<EntryToPersist>,
+    fingerprints: [DirFingerprint; 5],
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Option<usize>, Error> {
     if content_path == temp_path {
@@ -458,9 +461,6 @@ pub(crate) fn write_persisted_index_sync(
     if is_cancelled() {
         return Ok(None);
     }
-
-    let fingerprints = capture_content_fingerprints(content_path)
-        .map_err(|e| Error::from(e).append("Failed capturing content directory fingerprints"))?;
 
     let total_count = entries_mru_to_lru.len();
     let mut digests = Vec::with_capacity(total_count);

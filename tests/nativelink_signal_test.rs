@@ -102,6 +102,13 @@ struct Hub {
     ready_path: PathBuf,
 }
 
+impl Drop for Hub {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
 fn spawn_hub(dir: &Path, config: &Path, pause_ms: Option<u64>) -> Hub {
     let log_path = dir.join("hub.log");
     let ready_path = dir.join("startup-ready");
@@ -204,6 +211,26 @@ fn sigterm_during_slow_startup_exits_143() {
     assert!(
         !logs.contains("Ready, listening"),
         "startup must not finish after SIGTERM; logs:\n{logs}"
+    );
+}
+
+#[test]
+fn sigterm_after_filesystem_registration_during_startup_exits_143() {
+    let dir = test_tmpdir().join("sigterm-registered-filesystem");
+    fs::create_dir_all(&dir).expect("tmpdir");
+    let config = write_config(&dir, ephemeral_port(), true);
+    let mut hub = spawn_hub(&dir, &config, Some(8_000));
+    // The marker is emitted after stores and their shutdown hooks register.
+    wait_ready(&hub, Duration::from_secs(10));
+    send_sigterm(&hub.child);
+    assert_eq!(
+        wait_exit(&mut hub.child, Duration::from_secs(2)).code(),
+        Some(143)
+    );
+    assert!(!snapshot_logs(&hub).contains("Ready, listening"));
+    assert!(
+        !dir.join("tmp/content.index").exists(),
+        "startup abort skips persistence"
     );
 }
 

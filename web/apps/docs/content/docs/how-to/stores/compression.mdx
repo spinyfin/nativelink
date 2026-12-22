@@ -256,7 +256,7 @@ way; it's undone at the gRPC boundary before any store sees the bytes.
   wrapper.
 </NextStep>
 
-## Skipping the decompress/recompress round trip: `compression_algorithm.zstd`
+## Skipping the decompress/recompress round trip: `compression_algorithm.zstd` [#skipping-the-decompressrecompress-round-trip-compression_algorithmzstd]
 
 `compression_algorithm: { lz4: ... }` always decompresses to raw bytes at
 the store boundary, so a wire-compressed request still pays a

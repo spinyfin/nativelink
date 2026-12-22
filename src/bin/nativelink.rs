@@ -75,7 +75,7 @@ async fn inner_main(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     shutdown_rx: broadcast::Receiver<ShutdownGuard>,
-    scheduler_shutdown_tx: Sender<()>,
+    scheduler_shutdown_tx: Sender<bool>,
 ) -> Result<(), Error> {
     let server =
         nativelink::build_server(cfg, shutdown_tx, shutdown_rx, scheduler_shutdown_tx).await?;
@@ -201,10 +201,12 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             std::process::exit(130);
         });
         drop(shutdown_tx_clone.send(shutdown_guard.clone()));
-        scheduler_shutdown_rx
+        let was_running = scheduler_shutdown_rx
             .await
             .expect("Failed to receive scheduler shutdown");
-        let () = shutdown_guard.wait_for(Priority::P0).await;
+        if was_running {
+            let () = shutdown_guard.wait_for(Priority::P0).await;
+        }
         warn!("Successfully shut down nativelink.");
         std::process::exit(exit_code);
     });

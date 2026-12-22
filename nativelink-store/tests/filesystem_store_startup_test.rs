@@ -1302,3 +1302,122 @@ async fn oversized_index_counts_fall_back_to_scan_instead_of_allocating() -> Res
     );
     Ok(())
 }
+
+#[nativelink_test]
+async fn shutdown_snapshot_rejects_removal_after_path_extraction() -> Result<(), Error> {
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("snapshot-removal-content"),
+        temp_path: make_temp_path("snapshot-removal-temp"),
+        ..Default::default()
+    };
+    let hooks = FilesystemStoreTestHooks::default();
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 100, hooks.clone()).await?;
+    let key = digest_for(91, 4);
+    store
+        .update_oneshot(key, Bytes::from_static(b"data"))
+        .await?;
+    hooks.hold_persist_after_snapshot();
+    let saving = store.clone();
+    let task = tokio::spawn(async move {
+        saving.persist_index_on_shutdown().await;
+    });
+    hooks.wait_until_persist_after_snapshot_paused().await;
+    // Remove the already-copied content file before the writer starts. The
+    // fingerprints must cover extraction as well as serialization.
+    let path = std::fs::read_dir(format!("{}/d2", spec.content_path))?
+        .next()
+        .unwrap()?
+        .path();
+    std::fs::remove_file(path)?;
+    hooks.release_persist_after_snapshot();
+    task.await.unwrap();
+    assert!(!Path::new(&format!("{}/content.index", spec.temp_path)).exists());
+    drop(store);
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    reopened.wait_for_background_scan().await;
+    assert_eq!(reopened.has(key).await?, None);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn delayed_unlink_preserves_newer_shutdown_index() -> Result<(), Error> {
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("live-race-content"),
+        temp_path: make_temp_path("live-race-temp"),
+        ..Default::default()
+    };
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        for id in 1..=4 {
+            store
+                .update_oneshot(digest_for(id, 4), Bytes::from_static(b"data"))
+                .await?;
+        }
+    }
+    let hooks = FilesystemStoreTestHooks::default();
+    hooks.hold_persist_after_live();
+    hooks.hold_unlink_before_lock();
+    hooks.hold_unlink_finished();
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
+    hooks.wait_until_persist_after_live_paused().await;
+    let added = digest_for(95, 4);
+    store
+        .update_oneshot(added, Bytes::from_static(b"more"))
+        .await?;
+    hooks.wait_until_unlink_before_lock_paused().await;
+    hooks.release_persist_after_live();
+    store.persist_index_on_shutdown().await;
+    // An invalidation scheduled for the cold-scan index must not delete the
+    // newer clean-shutdown index when it finally runs.
+    hooks.release_unlink_before_lock();
+    hooks.wait_until_unlink_finished_paused().await;
+    assert!(Path::new(&format!("{}/content.index", spec.temp_path)).exists());
+    hooks.release_unlink_finished();
+    drop(store);
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    assert_eq!(reopened.has(added).await?, Some(4));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn mutation_before_live_publication_forces_shutdown_rewrite() -> Result<(), Error> {
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("live-before-content"),
+        temp_path: make_temp_path("live-before-temp"),
+        ..Default::default()
+    };
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        for id in 1..=4 {
+            store
+                .update_oneshot(digest_for(id, 4), Bytes::from_static(b"data"))
+                .await?;
+        }
+    }
+    let hooks = FilesystemStoreTestHooks::default();
+    hooks.hold_persist_before_live();
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
+    hooks.wait_until_persist_before_live_paused().await;
+    let added = digest_for(96, 4);
+    store
+        .update_oneshot(added, Bytes::from_static(b"more"))
+        .await?;
+    hooks.release_persist_before_live();
+    store.persist_index_on_shutdown().await;
+    drop(store);
+    // Force index hydration to pause: a fresh cold scan cannot hide a missing
+    // entry in the shutdown index by discovering it before the assertion.
+    let reopen_hooks = FilesystemStoreTestHooks::default();
+    reopen_hooks.hold_cold_scan_before_readdir();
+    reopen_hooks.hold_hydration_after_prepare();
+    let reopened =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, reopen_hooks.clone())
+            .await?;
+    assert_eq!(reopened.has(added).await?, Some(4));
+    reopen_hooks.release_cold_scan();
+    reopen_hooks.release_hydration_after_prepare();
+    Ok(())
+}

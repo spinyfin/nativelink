@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_lock::Mutex as AsyncMutex;
 use axum::Router;
@@ -56,7 +57,7 @@ use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::health_utils::HealthRegistryBuilder;
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
-use nativelink_util::shutdown_guard::ShutdownGuard;
+use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
 use nativelink_util::task::TaskExecutor;
 use nativelink_util::{background_spawn, fs, spawn};
 use nativelink_worker::local_worker::{WorkerRegistration, new_local_worker};
@@ -227,11 +228,38 @@ fn signal_test_startup_ready() {
     }
 }
 
+async fn drain_server(
+    mut server_shutdown_rx: broadcast::Receiver<ShutdownGuard>,
+    scheduler_shutdown_tx: Sender<bool>,
+    lifecycle: Arc<AtomicU8>,
+    worker_schedulers_for_shutdown: Arc<AsyncMutex<Option<WorkerSchedulerMap>>>,
+    store_manager: Arc<StoreManager>,
+) {
+    if let Ok(mut shutdown_guard) = server_shutdown_rx.recv().await {
+        let was_running = lifecycle.swap(2, Ordering::SeqCst) == 1;
+        let _ = scheduler_shutdown_tx.send(was_running);
+        if !was_running {
+            return;
+        }
+        // Workers retain LeastImportant guards through output upload.
+        // Wait before stopping their scheduler or freezing their stores.
+        shutdown_guard.wait_for(Priority::P1).await;
+        let worker_schedulers = worker_schedulers_for_shutdown.lock().await.clone();
+        if let Some(worker_schedulers) = worker_schedulers {
+            for (_name, scheduler) in worker_schedulers {
+                scheduler.shutdown(shutdown_guard.clone()).await;
+            }
+        }
+        store_manager.shutdown().await;
+        drop(shutdown_guard);
+    }
+}
+
 pub async fn build_server(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
-    mut server_shutdown_rx: broadcast::Receiver<ShutdownGuard>,
-    scheduler_shutdown_tx: Sender<()>,
+    server_shutdown_rx: broadcast::Receiver<ShutdownGuard>,
+    scheduler_shutdown_tx: Sender<bool>,
 ) -> Result<Server, Error> {
     let health_registry_builder =
         Arc::new(AsyncMutex::new(HealthRegistryBuilder::new("nativelink")));
@@ -244,24 +272,21 @@ pub async fn build_server(
     let shutdown_store_manager = store_manager.clone();
     let worker_schedulers_for_shutdown = Arc::new(AsyncMutex::new(None::<WorkerSchedulerMap>));
     let worker_schedulers_for_shutdown_task = worker_schedulers_for_shutdown.clone();
+    // 0 = starting, 1 = running, 2 = stopping. The signal and startup
+    // completion compete for the same transition, so a startup abort never
+    // starts optional index persistence.
+    let lifecycle = Arc::new(AtomicU8::new(0));
+    let shutdown_lifecycle = lifecycle.clone();
     background_spawn!("server_shutdown", async move {
-        if let Ok(shutdown_guard) = server_shutdown_rx.recv().await {
-            let _ = scheduler_shutdown_tx.send(());
-            let worker_schedulers = worker_schedulers_for_shutdown_task.lock().await.clone();
-            if let Some(worker_schedulers) = worker_schedulers {
-                for (_name, scheduler) in worker_schedulers {
-                    scheduler.shutdown(shutdown_guard.clone()).await;
-                }
-            }
-            shutdown_store_manager.shutdown().await;
-            drop(shutdown_guard);
-        }
+        drain_server(
+            server_shutdown_rx,
+            scheduler_shutdown_tx,
+            shutdown_lifecycle,
+            worker_schedulers_for_shutdown_task,
+            shutdown_store_manager,
+        )
+        .await;
     });
-    signal_test_startup_ready();
-    if let Some(pause) = test_startup_pause() {
-        info!("nativelink startup pause {pause:?}");
-        tokio::time::sleep(pause).await;
-    }
     {
         let mut health_registry_lock = health_registry_builder.lock().await;
 
@@ -277,6 +302,11 @@ pub async fn build_server(
                 .err_tip(|| format!("Failed to add store '{name}'"))?;
         }
         store_manager.run_post_init().await?;
+        signal_test_startup_ready();
+        if let Some(pause) = test_startup_pause() {
+            info!("nativelink startup pause {pause:?}");
+            tokio::time::sleep(pause).await;
+        }
 
         // Workers start after the listeners are up, but the health registry
         // is built with the listeners, so their registration flags are
@@ -962,6 +992,10 @@ pub async fn build_server(
         }
     }
 
+    // A startup signal has already released the process signal handler.
+    // Leave the stopping state intact without racing its exit code with a
+    // startup error returned from main.
+    let _transition = lifecycle.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
     Ok(Server {
         root_futures,
         single_use_enabled,
@@ -1103,9 +1137,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             scheduler_shutdown_rx.await.unwrap();
-            guard
-                .wait_for(nativelink_util::shutdown_guard::Priority::P0)
-                .await;
+            guard.wait_for(Priority::P0).await;
         })
         .await
         .expect("buffered shutdown must complete without hanging");
@@ -1139,13 +1171,64 @@ mod tests {
         let server = build_server(config, shutdown_tx, shutdown_rx, scheduler_shutdown_tx).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             scheduler_shutdown_rx.await.unwrap();
-            guard
-                .wait_for(nativelink_util::shutdown_guard::Priority::P0)
-                .await;
+            guard.wait_for(Priority::P0).await;
         })
         .await
         .expect("a shutdown queued before build_server must complete without polling root_futures");
         drop(server);
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn output_upload_after_signal_precedes_store_persistence() -> Result<(), Error> {
+        use nativelink_config::stores::FilesystemSpec;
+        use nativelink_store::filesystem_store::{FileEntryImpl, FilesystemStore};
+        use nativelink_util::store_trait::{Store, StoreLike};
+
+        let spec = FilesystemSpec {
+            content_path: nativelink_util::common::make_temp_path("drain-output-content"),
+            temp_path: nativelink_util::common::make_temp_path("drain-output-temp"),
+            ..Default::default()
+        };
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        let manager = Arc::new(StoreManager::new());
+        manager.add_store("outputs", Store::new(store.clone()))?;
+        let saving = store.clone();
+        manager.register_shutdown_hook(Arc::new(move || {
+            let saving = saving.clone();
+            Box::pin(async move {
+                saving.persist_index_on_shutdown().await;
+            })
+        }));
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let mut action_shutdown_rx = shutdown_tx.subscribe();
+        let (scheduler_tx, scheduler_rx) = oneshot::channel();
+        let drain = nativelink_util::spawn!(
+            "test_drain_server",
+            drain_server(
+                shutdown_rx,
+                scheduler_tx,
+                Arc::new(AtomicU8::new(1)),
+                Arc::new(AsyncMutex::new(None)),
+                manager,
+            )
+        );
+        let mut process_guard = ShutdownGuard::default();
+        drop(shutdown_tx.send(process_guard.clone()));
+        let action_guard = action_shutdown_rx.recv().await.unwrap();
+        scheduler_rx.await.unwrap();
+        // Model the worker's in-flight action: its guard remains held until
+        // output publication finishes, exactly as LocalWorker's drain does.
+        let output = nativelink_util::common::DigestInfo::new([99; 32], 4);
+        store
+            .update_oneshot(output, b"done".as_slice().into())
+            .await?;
+        assert_eq!(store.has(output).await?, Some(4));
+        assert!(!std::path::Path::new(&format!("{}/content.index", spec.temp_path)).exists());
+        drop(action_guard);
+        process_guard.wait_for(Priority::P0).await;
+        drain.await.unwrap();
+        assert!(std::path::Path::new(&format!("{}/content.index", spec.temp_path)).exists());
         Ok(())
     }
 }

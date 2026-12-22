@@ -56,10 +56,10 @@ use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::filesystem_store_index::{
     EntryToPersist, GENERATION_WATERMARK_STEP, HydrationSlot, LoadedPersistedIndex,
-    PERSISTED_INDEX_FILE, PersistedSnapshot, compute_background_generation_floor,
-    digest_key_from_record, system_time_to_unix_secs, try_load_persisted_index_sync,
-    unix_secs_to_system_time, version_from_u8, write_generation_watermark_sync,
-    write_persisted_index_sync,
+    PERSISTED_INDEX_FILE, PersistedSnapshot, capture_content_fingerprints,
+    compute_background_generation_floor, digest_key_from_record, system_time_to_unix_secs,
+    try_load_persisted_index_sync, unix_secs_to_system_time, version_from_u8,
+    write_generation_watermark_sync, write_persisted_index_sync,
 };
 
 // Default size to allocate memory of the buffer when reading files.
@@ -1063,6 +1063,11 @@ pub struct FilesystemStoreTestHooks {
     cold_scan_before_insert: Arc<TestBarrier>,
     emplace_after_rename: Arc<TestBarrier>,
     hydration_after_prepare: Arc<TestBarrier>,
+    persist_after_snapshot: Arc<TestBarrier>,
+    persist_before_live: Arc<TestBarrier>,
+    persist_after_live: Arc<TestBarrier>,
+    unlink_finished: Arc<TestBarrier>,
+    unlink_before_lock: Arc<TestBarrier>,
     persist_after_freeze: Arc<TestBarrier>,
     readdir_chunk: Arc<AtomicU64>,
     hydration_insert_chunk: Arc<AtomicU64>,
@@ -1076,6 +1081,11 @@ impl Default for FilesystemStoreTestHooks {
             cold_scan_before_insert: Arc::new(TestBarrier::new()),
             emplace_after_rename: Arc::new(TestBarrier::new()),
             hydration_after_prepare: Arc::new(TestBarrier::new()),
+            persist_after_snapshot: Arc::new(TestBarrier::new()),
+            persist_before_live: Arc::new(TestBarrier::new()),
+            persist_after_live: Arc::new(TestBarrier::new()),
+            unlink_finished: Arc::new(TestBarrier::new()),
+            unlink_before_lock: Arc::new(TestBarrier::new()),
             persist_after_freeze: Arc::new(TestBarrier::new()),
             readdir_chunk: Arc::new(AtomicU64::new(0)),
             hydration_insert_chunk: Arc::new(AtomicU64::new(0)),
@@ -1085,6 +1095,56 @@ impl Default for FilesystemStoreTestHooks {
 }
 
 impl FilesystemStoreTestHooks {
+    pub fn hold_persist_before_live(&self) {
+        self.persist_before_live.hold();
+    }
+    pub fn release_persist_before_live(&self) {
+        self.persist_before_live.release();
+    }
+    pub async fn wait_until_persist_before_live_paused(&self) {
+        self.persist_before_live.wait_until_waiting().await;
+    }
+
+    pub fn hold_unlink_finished(&self) {
+        self.unlink_finished.hold();
+    }
+    pub fn release_unlink_finished(&self) {
+        self.unlink_finished.release();
+    }
+    pub async fn wait_until_unlink_finished_paused(&self) {
+        self.unlink_finished.wait_until_waiting().await;
+    }
+
+    pub fn hold_unlink_before_lock(&self) {
+        self.unlink_before_lock.hold();
+    }
+    pub fn release_unlink_before_lock(&self) {
+        self.unlink_before_lock.release();
+    }
+    pub async fn wait_until_unlink_before_lock_paused(&self) {
+        self.unlink_before_lock.wait_until_waiting().await;
+    }
+
+    pub fn hold_persist_after_live(&self) {
+        self.persist_after_live.hold();
+    }
+    pub fn release_persist_after_live(&self) {
+        self.persist_after_live.release();
+    }
+    pub async fn wait_until_persist_after_live_paused(&self) {
+        self.persist_after_live.wait_until_waiting().await;
+    }
+
+    pub fn hold_persist_after_snapshot(&self) {
+        self.persist_after_snapshot.hold();
+    }
+    pub fn release_persist_after_snapshot(&self) {
+        self.persist_after_snapshot.release();
+    }
+    pub async fn wait_until_persist_after_snapshot_paused(&self) {
+        self.persist_after_snapshot.wait_until_waiting().await;
+    }
+
     pub fn hold_cold_scan_before_readdir(&self) {
         self.cold_scan_before_readdir.hold();
     }
@@ -2109,6 +2169,10 @@ async fn cold_scan_inner<Fe: FileEntry>(
             let Some(store) = weak_store.upgrade() else {
                 return Ok((false, total_scanned));
             };
+            if store.shutdown_requested.load(Ordering::Acquire) {
+                completed_all = false;
+                break 'dirs;
+            }
             let allow_unlink = !store.shared_context.content_mutation_gate.is_frozen();
             let (parsed, chunk_max_gen) = match stat_and_parse_entries(
                 path_root.clone(),
@@ -2413,6 +2477,7 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     mutation_epoch: Arc<AtomicU64>,
     live_index_valid: AtomicBool,
     index_write: TokioMutex<()>,
+    index_generation: AtomicU64,
     in_flight_promotions: AtomicUsize,
     promotion_drain: Notify,
     hydration_batch_notify: Notify,
@@ -2729,6 +2794,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             mutation_epoch: Arc::new(AtomicU64::new(0)),
             live_index_valid: AtomicBool::new(false),
             index_write: TokioMutex::new(()),
+            index_generation: AtomicU64::new(0),
             in_flight_promotions: AtomicUsize::new(0),
             promotion_drain: Notify::new(),
             hydration_batch_notify: Notify::new(),
@@ -3043,16 +3109,26 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     fn note_mutation(&self) {
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
-        if self.live_index_valid.swap(false, Ordering::AcqRel) {
-            self.unlink_persisted_index();
+        let generation = self.index_generation.load(Ordering::Acquire);
+        self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.live_index_valid.swap(false, Ordering::SeqCst) {
+            self.unlink_persisted_index(generation);
         }
     }
 
-    fn unlink_persisted_index(&self) {
+    fn unlink_persisted_index(&self, generation: u64) {
         let path = format!("{}/{PERSISTED_INDEX_FILE}", self.shared_context.temp_path);
+        let weak_store = self.weak_self.clone();
         background_spawn!("filesystem_store_unlink_index", async move {
-            if let Err(err) = fs::remove_file(&path).await
+            let Some(store) = weak_store.upgrade() else {
+                return;
+            };
+            store.test_hooks.unlink_before_lock.wait_if_held().await;
+            let _write_guard = store.index_write.lock().await;
+            // A newer write supersedes this invalidation, including a clean
+            // shutdown write that completed before this task was scheduled.
+            if store.index_generation.load(Ordering::Acquire) == generation
+                && let Err(err) = fs::remove_file(&path).await
                 && err.code != Code::NotFound
             {
                 warn!(
@@ -3061,6 +3137,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     "Failed to unlink stale persisted filesystem index"
                 );
             }
+            drop(_write_guard);
+            store.test_hooks.unlink_finished.wait_if_held().await;
         });
     }
 
@@ -3068,7 +3146,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         &self,
         cancel_epoch: Option<u64>,
     ) -> Result<Option<usize>, Error> {
-        let _write_guard = self.index_write.lock().await;
+        self.index_generation.fetch_add(1, Ordering::AcqRel);
         let is_bg_cancelled = || {
             cancel_epoch.is_some_and(|epoch| {
                 self.shutdown_requested.load(Ordering::Acquire)
@@ -3079,6 +3157,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             return Ok(None);
         }
         let anchor_unix_s = system_time_to_unix_secs(self.anchor_time);
+        // Capture before extracting paths: removals during extraction must
+        // invalidate the snapshot even when shutdown disables epoch cancellation.
+        let content_for_fingerprints = self.shared_context.content_path.clone();
+        let fingerprints = spawn_blocking!("filesystem_store_snapshot_fingerprints", move || {
+            capture_content_fingerprints(&content_for_fingerprints)
+        })
+        .await
+        .err_tip(|| "Failed joining fingerprint capture")??;
         let snapshots = self.evicting_map.snapshot_entries_mru_to_lru();
         let mut to_persist = Vec::with_capacity(snapshots.len());
         for (idx, snap) in snapshots.into_iter().enumerate() {
@@ -3108,6 +3194,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             });
         }
 
+        self.test_hooks.persist_after_snapshot.wait_if_held().await;
         let content_path = self.shared_context.content_path.clone();
         let temp_path = self.shared_context.temp_path.clone();
         let block_size = self.block_size;
@@ -3121,6 +3208,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 block_size,
                 next_gen,
                 to_persist,
+                fingerprints,
                 || {
                     cancel_epoch.is_some_and(|epoch| {
                         shutdown_requested.load(Ordering::Acquire)
@@ -3134,6 +3222,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     async fn persist_index_after_cold_scan(&self) {
+        let _write_guard = self.index_write.lock().await;
         if !self.temp_dirs_writable || self.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
@@ -3145,13 +3234,19 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     persisted_entries = count,
                     "Persisted filesystem store index after background directory scan"
                 );
-                if self.shutdown_requested.load(Ordering::Acquire)
-                    || self.mutation_epoch.load(Ordering::Acquire) != epoch
+                // Publish first, then recheck in the global atomic order. A
+                // mutation either observes true and unlinks, or this recheck
+                // observes its epoch and invalidates the file.
+                self.test_hooks.persist_before_live.wait_if_held().await;
+                self.live_index_valid.store(true, Ordering::SeqCst);
+                self.test_hooks.persist_after_live.wait_if_held().await;
+                if self.shutdown_requested.load(Ordering::SeqCst)
+                    || self.mutation_epoch.load(Ordering::SeqCst) != epoch
                 {
-                    self.unlink_persisted_index();
+                    self.live_index_valid.store(false, Ordering::SeqCst);
+                    self.unlink_persisted_index(self.index_generation.load(Ordering::Acquire));
                     return;
                 }
-                self.live_index_valid.store(true, Ordering::Release);
             }
             Ok(None) => {
                 debug!(
@@ -3234,7 +3329,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.test_hooks.persist_after_freeze.wait_if_held().await;
         self.drain_pending_hydration().await;
         self.forget_startup_removed();
-        if self.live_index_valid.load(Ordering::Acquire) {
+        let _write_guard = self.index_write.lock().await;
+        if self.live_index_valid.load(Ordering::SeqCst) {
             info!(
                 content_path = %self.shared_context.content_path,
                 "Reusing live filesystem store index on shutdown"

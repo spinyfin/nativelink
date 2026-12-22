@@ -2242,12 +2242,9 @@ your disk, with eviction that actually runs. **Time:** fifteen minutes.
 
 ## The recipe
 
-Create the parent directory and start NativeLink. The store scans
-`content_path` on boot and adopts every file whose name parses as a store key
-and generation (`<hash>-<size>-<generation>` under `d2/`, or
-`<key>-<generation>` under `s2/`); a file whose
-name does not parse is deleted. The scan reads metadata, not content, so it does not check
-that bytes still match their digest.
+Create the parent directory and start NativeLink. A small store is scanned
+before startup completes. For a large store, a valid `content.index` restores
+the lookup table immediately and hydrates entries in the background.
 
 ## The two paths
 
@@ -2286,7 +2283,7 @@ through to the slow store and refill the fast tier.
 
 # https://docs.nativelink.com/how-to/stores/s3-and-compatible
 
-**S3 and compatible**: Back the cache with Amazon S3, Cloudflare R2 or NetApp ONTAP S3: one store type, three providers, and the shared options that decide cost and failure behaviour.
+**S3 and compatible**: Back the cache with Amazon S3, Cloudflare R2, Alibaba Cloud OSS, or NetApp ONTAP S3, and choose the options that decide cost and failure behaviour.
 
 **Who this is for:** anyone who wants durability they don't operate, on S3 or
 something that speaks S3. **What you'll have at the end:** a bucket-backed CAS
@@ -2302,23 +2299,33 @@ config.
 
 ### Other services that speak S3
 
-The `aws` provider reaches any S3-compatible service, not only AWS. Four
-optional fields cover the difference:
+The `aws` provider can reach other S3-compatible services. For Alibaba Cloud OSS,
+use the dedicated [`oss` provider](#alibaba-cloud-oss), which configures its
+addressing and checksum requirements. Four optional fields configure other
+services:
 
 ## Cloudflare R2
 
 R2 has no regions from the client's point of view: the endpoint is derived
 entirely from your account ID.
 
+## Alibaba Cloud OSS
+
+The `oss` provider uses Alibaba Cloud's S3-compatible API with virtual-hosted
+addressing and explicit credentials for each store. It requires `region`,
+`bucket`, `access_key_id`, and `secret_access_key`; it does not fall back to the
+AWS credential chain. Optional fields include `session_token`, `endpoint`, `cname`,
+`key_prefix`, `retry`, and `multipart_max_concurrent_uploads` (default: 2).
+
 ## NetApp ONTAP S3
 
 On-premises S3 needs an explicit endpoint, the storage VM serving it, and
 usually a private CA bundle:
 
-## The options all three share
+## Common options for AWS, R2, and ONTAP
 
-Every provider flattens the same block of common options. These are the ones
-worth setting deliberately:
+The `aws`, `r2`, and `ontap` providers flatten the same block of common options.
+These are the ones worth setting deliberately:
 
 ## Steps
 
@@ -2564,6 +2571,49 @@ Action Cache entries because they are small single-`PUT` objects. Confirm you
 are on a NativeLink version that carries the `oci` provider rather than
 pointing the `aws` provider at an OCI endpoint by hand.
 
+# https://docs.nativelink.com/how-to/stores/oss
+
+**Alibaba Cloud OSS**: Use an OSS bucket as the cache through the S3-compatible API.
+
+The `oss` provider uses the [OSS S3-compatible API](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss)
+and the shared NativeLink S3 store. It derives the service endpoint from the
+bucket region, uses virtual-hosted addressing, and signs requests with AWS SigV4.
+Optional trailing checksums are disabled to avoid `aws-chunked` uploads.
+
+## Configure the store
+
+Configure credentials explicitly for each OSS store. Reference independent
+variables such as `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` through shell
+expansion. For temporary credentials, also configure `session_token`, for example
+`${OSS_SESSION_TOKEN}`. Keep the values out of source control.
+
+## Use a custom domain
+
+Set `cname: true` to use an HTTPS custom domain bound to the bucket. This option
+requires an explicit `endpoint`. The provider uses that host directly, without
+adding the bucket name to the host or path. The default is `cname: false`, which
+keeps virtual-hosted service-endpoint addressing.
+
+## Endpoint access restrictions
+
+Alibaba Cloud restricts default public endpoints for accounts that activated OSS
+on or after March 20, 2025, at 00:00 UTC+8, when the bucket is in a Chinese mainland
+region. Data operations can fail with `PublicEndpointForbidden` (HTTP 400).
+
+## Retry and resource behavior
+
+The optional `retry` object uses the standard store retry policy. SDK retries
+are disabled, but the shared HTTP transport also retries: its attempts can
+multiply the store retry loop. A total retry budget is not yet implemented.
+
+## Verify
+
+Point the CAS service at this store and run the same build twice with remote
+caching enabled. The first build should upload its outputs and the second should
+reuse them. Check both a small Action Cache entry and an object large enough to
+use multipart upload. A successful replay test does not establish compatibility
+with a live bucket, its permissions, or its endpoint restrictions.
+
 # https://docs.nativelink.com/how-to/stores/compose-stores
 
 **Compose stores**: The wrapper vocabulary (fast_slow, verify, dedup, existence_cache, size_partitioning, shard and the rest) and the order the layers have to go in.
@@ -2714,6 +2764,13 @@ NativeLink only advertises zstd when `remote_cache_compression` is true on the
 capabilities service **for that instance name**. An instance-name mismatch
 between the capabilities entry and the CAS or ByteStream entries is the usual
 cause.
+
+## Skipping the decompress/recompress round trip: `compression_algorithm.zstd`
+
+`compression_algorithm: { lz4: ... }` always decompresses to raw bytes at
+the store boundary, so a wire-compressed request still pays a
+decompress-on-write and recompress-on-read even though the bytes were zstd on
+the wire the whole time. `compression_algorithm: { zstd: ...
 
 # https://docs.nativelink.com/how-to/stores/chunking-and-dedup
 
@@ -4439,6 +4496,58 @@ No; it never checks that an object in `fast` also made it to `slow`.
   schedulers, and workers.
 - [Production configuration](/operate/production-config): the store
   composition a real cluster uses end to end.
+
+## Pass-through compression: `compression_algorithm.zstd`
+
+The `zstd` algorithm of `compression` keeps CAS blobs as zstd streams **at
+rest** instead of raw bytes. Unlike `compression_algorithm: { lz4: ... }`
+(which uses NativeLink's LZ4 framing and decompresses back to raw bytes at
+the `StoreDriver` boundary), `compression_algorithm: { zstd: ...
+
+### Placement: it must be the outermost store
+
+Every wrapper in the table above can nest at any depth. `compression` with
+`compression_algorithm.zstd` is different: **it must be the store the
+instance/CAS/ByteStream service points at directly** for the byte-for-byte
+passthrough to apply.
+
+### `compression_level`: capped at 19, not 22
+
+`compression_level` is optional and sets the level used for **two** things: the
+uploads this store compresses itself (identity clients), and the re-encoding of
+incoming compressed uploads when `max_recompression_size > 0`. Omitted, it uses
+level 3 and never re-encodes an already-compressed upload. When set, it must be
+in `1..=19` — NativeLink rejects anything outside that range at
+config-validation time (startup).
+
+### Bounds and admission: stopping a zstd bomb
+
+Every compressed input is bounded from both ends. `max_compressed_upload_size`
+caps the compressed bytes a client may push; exceeding it fails the upload with
+`RESOURCE_EXHAUSTED`. Independently, the decoder's output sink is capped at the
+digest's declared uncompressed size and rejects with `INVALID_ARGUMENT` the
+moment decoded bytes *would* exceed it — so a small "zstd bomb" that expands to
+a huge buffer is stopped…
+
+### `temp_path`: staging directory, size and place it deliberately
+
+Zstd compression stages every compressed upload larger than
+`max_inline_commit_size` as a temp file under `temp_path` before committing it to
+`backend`. Recompression keeps the decoded bytes in bounded memory and overwrites
+the same validated descriptor only when the result is smaller, so it never adds a
+second staging file.
+
+### Recompression: keep whichever encoding is smaller
+
+With `compression_level` set and `max_recompression_size > 0`, an incoming
+upload whose *decoded* size is within `max_recompression_size` gets
+re-encoded at `compression_level`, and zstd compression keeps whichever of the
+original or re-encoded stream is smaller.
+
+### Observability
+
+The store publishes its own counters, so the bounds above can be tuned against
+measurements rather than guesses:
 
 # https://docs.nativelink.com/reference/protocol-api
 
