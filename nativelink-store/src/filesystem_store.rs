@@ -2305,8 +2305,7 @@ async fn cold_scan_inner<Fe: FileEntry>(
                     secs,
                     &store.shared_context,
                 );
-                if let Some(superseded_gen) =
-                    store.cold_scan_tracker.superseded_generation(&p.key)
+                if let Some(superseded_gen) = store.cold_scan_tracker.superseded_generation(&p.key)
                     && p.generation.inner() < superseded_gen
                 {
                     superseded_to_retire.push(entry);
@@ -2347,11 +2346,7 @@ async fn cold_scan_inner<Fe: FileEntry>(
                         false,
                     )
                     .await;
-                store
-                    .test_hooks
-                    .cold_scan_after_insert
-                    .wait_if_held()
-                    .await;
+                store.test_hooks.cold_scan_after_insert.wait_if_held().await;
                 if store.shutdown_requested.load(Ordering::Acquire) {
                     completed_all = false;
                     break 'dirs;
