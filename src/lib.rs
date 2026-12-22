@@ -209,6 +209,9 @@ pub async fn build_server(
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
 ) -> Result<Server, Error> {
+    // Subscribe before store initialization so a SIGTERM arriving while stores
+    // are opening is buffered rather than dropped on a zero-receiver channel.
+    let mut server_shutdown_rx = shutdown_tx.subscribe();
     let health_registry_builder =
         Arc::new(AsyncMutex::new(HealthRegistryBuilder::new("nativelink")));
     let mut worker_registrations: Vec<Arc<WorkerRegistration>> = Vec::new();
@@ -913,14 +916,16 @@ pub async fn build_server(
         }
     }
 
-    // Set up a shutdown handler for the worker schedulers.
-    let mut shutdown_rx = shutdown_tx.subscribe();
+    // Set up a shutdown handler for the worker schedulers and store snapshots.
+    let shutdown_store_manager = store_manager.clone();
     root_futures.push(Box::pin(async move {
-        if let Ok(shutdown_guard) = shutdown_rx.recv().await {
-            let _ = scheduler_shutdown_tx.send(());
+        if let Ok(shutdown_guard) = server_shutdown_rx.recv().await {
+            drop(scheduler_shutdown_tx.send(()));
             for (_name, scheduler) in worker_schedulers {
                 scheduler.shutdown(shutdown_guard.clone()).await;
             }
+            shutdown_store_manager.shutdown().await;
+            drop(shutdown_guard);
         }
         Ok(())
     }));
@@ -1017,6 +1022,60 @@ mod tests {
             },
         });
 
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn build_server_persists_index_and_honors_buffered_shutdown() -> Result<(), Error> {
+        let (scheduler_shutdown_tx, scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let content_path = nativelink_util::common::make_temp_path("srv-shutdown-content");
+        let temp_path = nativelink_util::common::make_temp_path("srv-shutdown-temp");
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [
+                    {{
+                        name: "FS_STORE",
+                        filesystem: {{
+                            content_path: "{content_path}",
+                            temp_path: "{temp_path}",
+                        }},
+                    }},
+                ],
+                servers: [
+                    {{
+                        name: "test_server",
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                        services: {{ health: {{}} }},
+                    }},
+                ],
+            }}"#
+        ))
+        .unwrap();
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let mut guard = ShutdownGuard::default();
+        // Send shutdown before `root_futures` starts polling, matching a SIGTERM
+        // delivered while `build_server` was still running.
+        drop(shutdown_tx.send(guard.clone()));
+
+        let root = nativelink_util::spawn!("test_root_futures", async move {
+            try_join_all(server.root_futures).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            scheduler_shutdown_rx.await.unwrap();
+            guard
+                .wait_for(nativelink_util::shutdown_guard::Priority::P0)
+                .await;
+        })
+        .await
+        .expect("buffered shutdown must complete without hanging");
+        drop(root);
+
+        assert!(
+            std::path::Path::new(&format!("{temp_path}/content.index")).exists(),
+            "clean server shutdown must persist filesystem store index"
+        );
         Ok(())
     }
 }
