@@ -21,7 +21,7 @@ use futures::StreamExt;
 use mock_instant::global::SystemTime as MockSystemTime;
 use nativelink_config::schedulers::{PropertyType, SimpleSpec, SpotSpilloverSpec};
 use nativelink_config::stores::RedisSpec;
-use nativelink_error::{Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     ExecuteRequest, Platform, digest_function,
@@ -45,7 +45,9 @@ use nativelink_util::action_messages::{
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ClientStateManager, OperationFilter,
+};
 use nativelink_util::platform_properties::{
     LOCAL_ONLY_PROPERTY, LOCAL_ONLY_VALUE, OS_FAMILY_LINUX, OS_FAMILY_PROPERTY, PlatformProperties,
     SPOT_ELIGIBLE_PROPERTY, SPOT_ELIGIBLE_VALUE, WORKER_HOST_PROPERTY, WORKER_TIER_LOCAL,
@@ -56,7 +58,6 @@ use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use redis::Value;
 use tokio::sync::{Notify, mpsc};
-use tonic::Code;
 use utils::scheduler_utils::update_eq;
 
 mod utils {
@@ -789,6 +790,88 @@ fn redis_spot_action(digest: DigestInfo, spot_eligible: bool) -> Arc<ActionInfo>
     })
 }
 
+/// Greppable marker on the one line the Spot join test prints when it fails.
+const SPOT_JOIN_MARKER: &str = "SPOT_REDIS_JOIN_FORK";
+
+/// Bounds the wait for a dispatch, so one that never happens fails the test
+/// with its diagnostics instead of hanging it.
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the Spot join test has submitted and received so far, reported when it
+/// fails.
+#[derive(Default)]
+struct SpotJoinProgress {
+    fill: Option<Box<dyn ActionStateResult>>,
+    eligible: Option<Box<dyn ActionStateResult>>,
+    ineligible: Option<Box<dyn ActionStateResult>>,
+    local_fill_started: bool,
+    spot_eligible_started: bool,
+    unexpected_spot_message: bool,
+}
+
+impl SpotJoinProgress {
+    async fn report(&self) -> String {
+        format!(
+            "local_fill_start_arrived={} spot_eligible_start_arrived={} \
+             unexpected_spot_message={} fill=[{}] eligible=[{}] ineligible=[{}]",
+            self.local_fill_started,
+            self.spot_eligible_started,
+            self.unexpected_spot_message,
+            describe_operation(self.fill.as_deref()).await,
+            describe_operation(self.eligible.as_deref()).await,
+            describe_operation(self.ineligible.as_deref()).await,
+        )
+    }
+}
+
+async fn describe_operation(operation: Option<&dyn ActionStateResult>) -> String {
+    let Some(operation) = operation else {
+        return "not_submitted".to_string();
+    };
+    let stage = match operation.as_state().await {
+        Ok((state, _)) => format!("stage={:?}", state.stage),
+        Err(err) => format!("state_error={err:?}"),
+    };
+    let info = match operation.as_action_info().await {
+        Ok((info, _)) => format!(
+            "spot_eligible={} uncacheable={}",
+            info.platform_properties
+                .get(SPOT_ELIGIBLE_PROPERTY)
+                .is_some_and(|value| value == SPOT_ELIGIBLE_VALUE),
+            matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
+        ),
+        Err(err) => format!("action_info_error={err:?}"),
+    };
+    format!("{stage} {info}")
+}
+
+/// Waits for the `StartAction` that a dispatch sends to `rx`.
+///
+/// The scheduler's own matching loop runs beside `do_try_match_for_test`. When
+/// the loop assigns an operation first, the test's pass finds nothing queued and
+/// returns before the loop has sent the message, so the message has to be
+/// awaited rather than polled.
+async fn wait_for_start(rx: &mut mpsc::Receiver<UpdateForWorker>, what: &str) -> Result<(), Error> {
+    let message = tokio::time::timeout(DISPATCH_TIMEOUT, rx.recv())
+        .await
+        .map_err(|_| {
+            make_err!(
+                Code::DeadlineExceeded,
+                "{what}: no StartAction within {DISPATCH_TIMEOUT:?}"
+            )
+        })?;
+    error_if!(
+        !matches!(
+            message,
+            Some(UpdateForWorker {
+                update: Some(update_for_worker::Update::StartAction(_))
+            })
+        ),
+        "{what}: expected StartAction"
+    );
+    Ok(())
+}
+
 /// `StoreAwaitedActionDb::add_action` must fork an ineligible joiner as
 /// Uncacheable when the shared operation is already executing on Spot.
 #[nativelink_test]
@@ -843,42 +926,77 @@ async fn ineligible_join_of_executing_spot_action_forks_uncacheable() -> Result<
     let mut rx_local = add_typed_worker(&scheduler, "linux-local-1", WORKER_TIER_LOCAL, 1).await?;
     let mut rx_spot = add_typed_worker(&scheduler, "az-spot-1", WORKER_TIER_SPOT, 8).await?;
 
-    let fill = redis_spot_action(DigestInfo::new([1; 32], 1), false);
-    let _fill_listener = scheduler
-        .add_action(OperationId::from("fill"), fill)
-        .await?;
-    scheduler.do_try_match_for_test().await?;
-    assert!(matches!(
-        rx_local.try_recv().expect("local fill").update,
-        Some(update_for_worker::Update::StartAction(_))
-    ));
+    let mut progress = SpotJoinProgress::default();
+    let outcome: Result<(), Error> = async {
+        let fill = redis_spot_action(DigestInfo::new([1; 32], 1), false);
+        progress.fill = Some(
+            scheduler
+                .add_action(OperationId::from("fill"), fill)
+                .await?,
+        );
+        scheduler.do_try_match_for_test().await?;
+        wait_for_start(&mut rx_local, "local fill").await?;
+        progress.local_fill_started = true;
 
-    let digest = DigestInfo::new([42; 32], 123);
-    let executing = scheduler
-        .add_action(
-            OperationId::from("eligible"),
-            redis_spot_action(digest, true),
-        )
-        .await?;
-    scheduler.do_try_match_for_test().await?;
-    assert!(matches!(
-        rx_spot.try_recv().expect("spot eligible").update,
-        Some(update_for_worker::Update::StartAction(_))
-    ));
-    let (executing_state, _) = executing.as_state().await?;
-    assert_eq!(executing_state.stage, ActionStage::Executing);
+        let digest = DigestInfo::new([42; 32], 123);
+        let executing = progress.eligible.insert(
+            scheduler
+                .add_action(
+                    OperationId::from("eligible"),
+                    redis_spot_action(digest, true),
+                )
+                .await?,
+        );
+        scheduler.do_try_match_for_test().await?;
+        wait_for_start(&mut rx_spot, "spot eligible").await?;
+        progress.spot_eligible_started = true;
+        let (executing_state, _) = executing.as_state().await?;
+        error_if!(
+            executing_state.stage != ActionStage::Executing,
+            "eligible operation is not executing"
+        );
 
-    let forked = scheduler
-        .add_action(
-            OperationId::from("ineligible"),
-            redis_spot_action(digest, false),
-        )
-        .await?;
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(rx_spot.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    let (forked_state, _) = forked.as_state().await?;
-    assert_eq!(forked_state.stage, ActionStage::Queued);
-    let (still_executing, _) = executing.as_state().await?;
-    assert_eq!(still_executing.stage, ActionStage::Executing);
+        let forked = progress.ineligible.insert(
+            scheduler
+                .add_action(
+                    OperationId::from("ineligible"),
+                    redis_spot_action(digest, false),
+                )
+                .await?,
+        );
+        scheduler.do_try_match_for_test().await?;
+        let spot_message = rx_spot.try_recv();
+        progress.unexpected_spot_message = spot_message.is_ok();
+        error_if!(
+            spot_message != Err(mpsc::error::TryRecvError::Empty),
+            "spot worker must receive nothing for the ineligible joiner"
+        );
+        let (forked_state, _) = forked.as_state().await?;
+        error_if!(
+            forked_state.stage != ActionStage::Queued,
+            "ineligible joiner is not queued"
+        );
+        let (forked_info, _) = forked.as_action_info().await?;
+        error_if!(
+            !matches!(
+                forked_info.unique_qualifier,
+                ActionUniqueQualifier::Uncacheable(_)
+            ),
+            "ineligible joiner did not fork as uncacheable"
+        );
+        let (still_executing, _) = executing.as_state().await?;
+        error_if!(
+            still_executing.stage != ActionStage::Executing,
+            "eligible operation stopped executing"
+        );
+        Ok(())
+    }
+    .await;
+    if let Err(err) = outcome {
+        panic!(
+            "{SPOT_JOIN_MARKER} error={err:?} {}",
+            progress.report().await
+        );
+    }
     Ok(())
 }
