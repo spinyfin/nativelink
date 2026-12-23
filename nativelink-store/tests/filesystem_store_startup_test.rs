@@ -716,16 +716,11 @@ async fn complete_cold_scan_writes_index_before_shutdown() -> Result<(), Error> 
     let store = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
     store.wait_for_background_scan().await;
     let index_file = format!("{}/content.index", spec.temp_path);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if Path::new(&index_file).exists() {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("cold-scan index write did not finish after startup_done");
+    store.wait_for_post_scan_index_persist().await;
+    assert!(
+        Path::new(&index_file).exists(),
+        "post-scan persist must write {index_file}"
+    );
     Ok(())
 }
 
@@ -1014,8 +1009,14 @@ async fn shutdown_before_live_index_valid_rewrites() -> Result<(), Error> {
         Path::new(&index_file).exists(),
         "index file must exist before live_index_valid"
     );
+    // Keep the old index open until the inodes are compared. The stale-index
+    // unlink can run before the shutdown rewrite, and a freed inode number may
+    // be reused for the new file.
     #[cfg(unix)]
-    let ino_before = std::fs::metadata(&index_file)
+    let old_index = std::fs::File::open(&index_file).expect("open index before shutdown");
+    #[cfg(unix)]
+    let ino_before = old_index
+        .metadata()
         .expect("index metadata before shutdown")
         .ino();
 
@@ -1042,6 +1043,7 @@ async fn shutdown_before_live_index_valid_rewrites() -> Result<(), Error> {
             store.live_index_is_valid(),
             store.mutation_epoch()
         );
+        drop(old_index);
     }
     drop(store);
     Ok(())
