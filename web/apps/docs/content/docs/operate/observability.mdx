@@ -342,6 +342,18 @@ store tier, health and connection pool families. Nothing under
 `deployment-examples/metrics/` queries them yet, so the queries below are the
 starting point.
 
+### Action-cache hit output size [#action-cache-hit-output-size]
+
+`action_cache.hit.output.size` (Prometheus
+`nativelink_action_cache_hit_output_size`) is a histogram of the bytes in each
+successful `GetActionResult` response. Its `platform` and `group` labels carry
+the same values as `workload.action.actions`: `platform` is `macos`, `linux` or
+`unknown`, and `group` is the action type (`test`, `codesign`, `compile`,
+`link`, `archive`, `generate`, `other` or `unknown`). It uses the same size
+calculation and bucket boundaries as `execution.output.size`, so the two can be
+compared by aggregating each to `le` first. Output directories are excluded
+from both, because sizing them would require reading their `Tree` blobs.
+
 ## Queries worth having [#queries-worth-having]
 
 Cache hit rate, per cache type:
