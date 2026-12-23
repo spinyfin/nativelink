@@ -103,10 +103,20 @@ The XOR is what makes an *earlier* timestamp sort *higher*, so the rule falls
 out of the encoding: **priority dominates absolutely, and ties break in
 favour of the action that arrived first**, at one-second resolution; actions
 inserted within the same second are ordered by operation ID, which is
-effectively arbitrary. It has no aging, no starvation
-guard, and no fairness across clients. A client that submits everything at
-priority 1000 will starve a client at priority 0 indefinitely, and nothing in
-the scheduler will intervene.
+effectively arbitrary. The key has no aging and no fairness across clients. By
+default nothing else does either: a client that submits everything at priority
+1000 starves a client at priority 0 indefinitely.
+
+**`max_priority_bypass_s`** bounds that. Off by default; when set, an action
+that has been queued longer than this many seconds is listed ahead of every
+action that has not, oldest first, whatever their priorities. The scheduler
+applies it to each listing of the queue rather than to the stored key, so
+matching, reservation holds and the admin queue listing agree.
+
+A request that joins a queued action raises it to the highest priority among
+its requests, keeping its queue time. Priority is never lowered, including
+after the client that asked for it goes away, and joining an action that is
+already running changes nothing.
 
 Priority is a contract between the people sharing a cluster, enforced
 socially. If you need it enforced mechanically, that has to happen in front
@@ -181,8 +191,8 @@ store-backed queue (the listing serves the record it already loaded, and
 only the client keepalive is read), so on a long queue a worker that
 finishes mid-pass would otherwise hand its room to whatever action the pass
 happened to be reading, newer than everything it had already passed over. Instead, actions that found
-no room are parked in the order the queue listed them, highest priority first
-and then oldest, and when the fleet's capacity changes the pass offers the
+no room are parked in the order the queue listed them (highest priority first
+and then oldest, after any past `max_priority_bypass_s`), and when the fleet's capacity changes the pass offers the
 room to the parked actions in that order before the one in hand, asking the
 fleet once per property shape. `scheduler.matching.parked_dispatched` counts
 the parked actions a worker was actually told to run that way; a non-zero
@@ -493,11 +503,12 @@ For the operational levers, see [tuning](/operate/tuning).
     latency directly. It defaults to five seconds.
   </Accordion>
   <Accordion title="Can I stop one team starving another?" id="priority-starvation">
-    Not inside the scheduler. Ordering is priority-dominant with no aging and
-    no per-client fairness, so a client submitting everything at high priority
-    will starve everyone below it. Enforcement has to sit in front of the
-    scheduler: separate instance names with separate schedulers, or an
-    admission layer that normalises priority.
+    Only partly. `max_priority_bypass_s` bounds how long higher priorities can
+    keep a queued action waiting, but there is no per-client fairness, so a
+    client submitting everything at high priority still goes first until others
+    reach the bound. Real enforcement has to sit in front of the scheduler:
+    separate instance names with separate schedulers, or an admission layer
+    that normalises priority.
   </Accordion>
 </Accordions>
 

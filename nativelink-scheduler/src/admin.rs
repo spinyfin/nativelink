@@ -51,8 +51,9 @@ pub struct QueuedDemand {
     pub client_last_seen_ms: Option<u64>,
 }
 
-/// Every queued action of the scheduler, highest priority first and then
-/// oldest, as the store yields them.
+/// Every queued action of the scheduler, in the order the matcher takes them:
+/// any past `max_priority_bypass_s` oldest first, then highest priority and
+/// then oldest.
 pub async fn queued_demand(scheduler: &dyn ClientStateManager) -> Result<Vec<QueuedDemand>, Error> {
     let mut stream = scheduler
         .filter_operations(OperationFilter {

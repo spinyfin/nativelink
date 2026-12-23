@@ -1396,6 +1396,7 @@ impl SimpleScheduler {
             now_fn,
             Some(worker_registry.clone()),
         );
+        state_manager.set_max_priority_bypass(Duration::from_secs(spec.max_priority_bypass_s));
 
         // The id this scheduler publishes its fleet to its peers under, and
         // takes its turn holding workers by.
