@@ -196,13 +196,17 @@ impl ActionCache for AcServer {
             error!(error = ?err, "Error in get_action_result");
         }
 
-        if result.is_ok() {
+        if let Ok(response) = &result {
             let ctx = opentelemetry::Context::current();
             let metadata = ctx
                 .baggage()
                 .get(BAZEL_METADATA_KEY)
                 .and_then(|value| request_metadata_from_baggage(value.as_str()).ok());
             nativelink_util::workload_metrics::cache_hit(metadata.as_ref());
+            nativelink_util::workload_metrics::cache_hit_output_size(
+                metadata.as_ref(),
+                nativelink_util::metrics::cached_output_bytes(response.get_ref()),
+            );
         }
         result.map_err(Into::into)
     }

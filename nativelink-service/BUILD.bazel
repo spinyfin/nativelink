@@ -68,6 +68,7 @@ rust_test_suite(
     # sanitizer runs), timing out the suite without any test actually hanging.
     timeout = "moderate",
     srcs = [
+        "tests/ac_server_output_size_metrics_test.rs",
         "tests/ac_server_test.rs",
         "tests/ac_server_workload_metrics_test.rs",
         "tests/bep_server_test.rs",

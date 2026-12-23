@@ -10,6 +10,8 @@ use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use opentelemetry::{KeyValue, global, metrics};
 use parking_lot::Mutex;
 
+use crate::metrics::EXECUTION_METRICS;
+
 /// Labels admitted during this hub process never get evicted/reused: `OTel`
 /// cumulative instruments retain old attribute sets even after an LRU eviction.
 /// Overflow stays in "other"; missing/invalid metadata stays in "unknown".
@@ -279,6 +281,18 @@ pub fn cache_hit(metadata: Option<&RequestMetadata>) {
     for (projection, attrs) in PROJECTIONS.iter().zip(attributes(os, metadata, false)) {
         projection.record(&attrs, None);
     }
+}
+
+/// Record the output size of an action-cache hit, labeled with the `platform`
+/// and action-type `group` of `workload.action.actions`.
+pub fn cache_hit_output_size(metadata: Option<&RequestMetadata>, bytes: u64) {
+    let os = metadata.map_or("unknown", |md| invocation_source(md).0);
+    let mnemonic = metadata.map_or("", |md| md.action_mnemonic.as_str());
+    // The action types are a finite set, so this projection always admits.
+    let attrs = PROJECTIONS[0].attrs(os, action_type(mnemonic), true);
+    EXECUTION_METRICS
+        .action_cache_hit_output_size
+        .record(bytes, &attrs);
 }
 
 static QUEUE_WAIT: LazyLock<metrics::Histogram<f64>> = LazyLock::new(|| {

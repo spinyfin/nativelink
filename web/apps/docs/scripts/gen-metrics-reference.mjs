@@ -235,7 +235,11 @@ function parseGroups(src) {
 
       const descM = /\.with_description\(([\s\S]*?)\)\s*\n/.exec(chain);
       const unitM = /\.with_unit\("([^"]*)"\)/.exec(chain);
-      const boundsM = /\.with_boundaries\(vec!\[([\s\S]*?)\]\)/.exec(chain);
+      // Boundaries are a literal, or a `const` array shared by instruments.
+      const sharedM = /\.with_boundaries\((\w+)\.to_vec\(\)\)/.exec(chain);
+      const boundsM = sharedM
+        ? new RegExp(`const ${sharedM[1]}: [^=]*= \\[([\\s\\S]*?)\\];`).exec(src)
+        : /\.with_boundaries\(vec!\[([\s\S]*?)\]\)/.exec(chain);
       const boundaries = boundsM
         ? boundsM[1]
             .replace(/\/\/[^\n]*/g, "")

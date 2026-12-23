@@ -146,6 +146,7 @@ wrapped with `cache_metrics`; configuring OTEL alone doesn't enable them.
 | `nativelink_execution_completed_count_total`   | Counter   | Completed executions                               | `execution_result`, `execution_action_digest` |
 | `nativelink_execution_stage_transitions_total` | Counter   | Stage transition events                            | `execution_instance`, `execution_priority`    |
 | `nativelink_execution_output_size`             | Histogram | Size of execution outputs                          | -                                             |
+| `nativelink_action_cache_hit_output_size`      | Histogram | Output size of action-cache hits                   | `platform`, `group`                           |
 | `nativelink_execution_retry_count_total`       | Counter   | Number of retries                                  | -                                             |
 
 **Execution Stages:**

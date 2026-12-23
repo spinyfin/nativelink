@@ -67,6 +67,9 @@ impl InstrumentProvider for Recorder {
     fn f64_gauge(&self, b: InstrumentBuilder<'_, Gauge<f64>>) -> Gauge<f64> {
         Gauge::new(self.instrument(&b.name))
     }
+    fn u64_histogram(&self, b: HistogramBuilder<'_, Histogram<u64>>) -> Histogram<u64> {
+        Histogram::new(self.instrument(&b.name))
+    }
     fn f64_histogram(&self, b: HistogramBuilder<'_, Histogram<f64>>) -> Histogram<f64> {
         Histogram::new(self.instrument(&b.name))
     }

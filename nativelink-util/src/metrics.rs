@@ -17,6 +17,9 @@
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
+use nativelink_proto::build::bazel::remote::execution::v2::{
+    ActionResult as ProtoActionResult, Digest,
+};
 use opentelemetry::{InstrumentationScope, KeyValue, Value, global, metrics};
 
 use crate::action_messages::{ActionResult, ActionStage};
@@ -693,18 +696,16 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
 
         execution_output_size: meter
             .u64_histogram("execution.output.size")
-            .with_description("Size of execution outputs in bytes")
+            .with_description("Bytes of output files, stdout and stderr per completed execution; output directories are not counted")
             .with_unit("By")
-            .with_boundaries(vec![
-                1_024.0,          // 1KB
-                10_240.0,         // 10KB
-                102_400.0,        // 100KB
-                1_048_576.0,      // 1MB
-                10_485_760.0,     // 10MB
-                104_857_600.0,    // 100MB
-                1_073_741_824.0,  // 1GB
-                10_737_418_240.0, // 10GB
-            ])
+            .with_boundaries(OUTPUT_SIZE_BOUNDARIES.to_vec())
+            .build(),
+
+        action_cache_hit_output_size: meter
+            .u64_histogram("action_cache.hit.output.size")
+            .with_description("Bytes of output files, stdout and stderr per successful GetActionResult response; output directories are not counted")
+            .with_unit("By")
+            .with_boundaries(OUTPUT_SIZE_BOUNDARIES.to_vec())
             .build(),
 
         execution_retry_count: meter
@@ -736,8 +737,11 @@ pub struct ExecutionMetrics {
     pub execution_completed_count: metrics::Counter<u64>,
     /// Number of stage transitions
     pub execution_stage_transitions: metrics::Counter<u64>,
-    /// Histogram of output sizes in bytes
+    /// Histogram of output sizes in bytes, not counting output directories
     pub execution_output_size: metrics::Histogram<u64>,
+    /// Histogram of output sizes of action-cache hits in bytes, not counting
+    /// output directories
+    pub action_cache_hit_output_size: metrics::Histogram<u64>,
     /// Counter for execution retries
     pub execution_retry_count: metrics::Counter<u64>,
     /// Peak memory an action used, as sampled by the worker.
@@ -912,14 +916,58 @@ pub fn record_completed_execution_metrics(
 /// stdout and stderr digests.
 #[must_use]
 pub fn execution_output_bytes(action_result: &ActionResult) -> u64 {
-    action_result
-        .output_files
-        .iter()
-        .map(|f| f.digest.size_bytes())
-        .sum::<u64>()
-        + action_result.stdout_digest.size_bytes()
-        + action_result.stderr_digest.size_bytes()
+    output_bytes(
+        action_result
+            .output_files
+            .iter()
+            .map(|f| f.digest.size_bytes()),
+        action_result.stdout_digest.size_bytes(),
+        action_result.stderr_digest.size_bytes(),
+    )
 }
+
+/// [`execution_output_bytes`] for a stored action result, as served by the
+/// action cache. An absent digest counts as zero bytes.
+#[must_use]
+pub fn cached_output_bytes(action_result: &ProtoActionResult) -> u64 {
+    let size =
+        |digest: Option<&Digest>| digest.map_or(0, |d| u64::try_from(d.size_bytes).unwrap_or(0));
+    output_bytes(
+        action_result
+            .output_files
+            .iter()
+            .map(|f| size(f.digest.as_ref())),
+        size(action_result.stdout_digest.as_ref()),
+        size(action_result.stderr_digest.as_ref()),
+    )
+}
+
+/// The one definition of output size, shared by the execution and cache-hit
+/// histograms so their buckets are comparable. Output directories are left
+/// out: an action result only names their `Tree` blobs, so sizing their
+/// contents would take a store read.
+///
+/// Stored action results are client-supplied, so the sum is bounded to keep
+/// the histogram's `u64` sum from overflowing.
+fn output_bytes(files: impl Iterator<Item = u64>, stdout: u64, stderr: u64) -> u64 {
+    files
+        .fold(stdout.saturating_add(stderr), u64::saturating_add)
+        .min(OUTPUT_SIZE_MAX_BYTES)
+}
+
+const OUTPUT_SIZE_MAX_BYTES: u64 = 1 << 50; // 1 PiB.
+
+/// Bucket boundaries, in bytes, of both output size histograms.
+const OUTPUT_SIZE_BOUNDARIES: [f64; 8] = [
+    1_024.0,          // 1KiB
+    10_240.0,         // 10KiB
+    102_400.0,        // 100KiB
+    1_048_576.0,      // 1MiB
+    10_485_760.0,     // 10MiB
+    104_857_600.0,    // 100MiB
+    1_073_741_824.0,  // 1GiB
+    10_737_418_240.0, // 10GiB
+];
 
 /// Input mount counters, emitted by workers rather than schedulers.
 pub static INPUT_MOUNT_METRICS: LazyLock<InputMountMetrics> = LazyLock::new(|| {
