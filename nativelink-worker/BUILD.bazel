@@ -119,6 +119,7 @@ rust_test_suite(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:macos": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "//conditions:default": [],
     }),
 )

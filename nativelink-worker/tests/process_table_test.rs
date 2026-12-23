@@ -46,12 +46,108 @@ fn spawn_idle_child() -> Child {
         .expect("the idle child spawns")
 }
 
-/// Keeps this thread busy for `duration`.
-fn spin_for(duration: Duration) {
-    let busy_until = std::time::Instant::now() + duration;
+const CPU_WORK_TARGET: Duration = Duration::from_millis(300);
+const SPIN_DEADLINE: Duration = Duration::from_mins(1);
+
+#[derive(Clone, Copy, Debug)]
+struct CpuWorkSample {
+    cpu_ms: u128,
+    wall_ms: u128,
+}
+
+#[cfg(target_family = "unix")]
+fn process_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, initialized `timespec` that outlives the call.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut ts) };
+    assert_eq!(
+        status,
+        0,
+        "clock_gettime(CLOCK_PROCESS_CPUTIME_ID) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let secs = u64::try_from(ts.tv_sec).expect("process CPU clock seconds are non-negative");
+    let nanos = u32::try_from(ts.tv_nsec).expect("process CPU clock nanoseconds fit in u32");
+    Duration::new(secs, nanos)
+}
+
+#[cfg(target_family = "windows")]
+fn process_cpu_time() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the
+    // lifetime of the process, and all out pointers outlive the call.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "GetProcessTimes(GetCurrentProcess()) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let filetime_ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let total_100ns = filetime_ticks(kernel).saturating_add(filetime_ticks(user));
+    Duration::from_nanos(total_100ns.saturating_mul(100))
+}
+
+fn available_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get)
+}
+
+fn format_cpu_sample(test_name: &str, code_cpu_ms: Option<u64>, sample: CpuWorkSample) -> String {
+    let code_cpu_ms = code_cpu_ms.map_or_else(|| "unavailable".to_owned(), |ms| ms.to_string());
+    format!(
+        "PROCESS_TABLE_CPU_SAMPLE test={test_name} code_cpu_ms={code_cpu_ms} clock_cpu_ms={} wall_ms={} available_cpus={}",
+        sample.cpu_ms,
+        sample.wall_ms,
+        available_parallelism()
+    )
+}
+
+/// Keeps this thread busy until the process has consumed `target` of CPU time
+/// according to an OS clock independent of `process_table`, failing after
+/// `SPIN_DEADLINE` of wall-clock time.
+fn spin_for_cpu_time(test_name: &str, target: Duration) -> CpuWorkSample {
+    let wall_start = std::time::Instant::now();
+    let deadline = wall_start + SPIN_DEADLINE;
+    let cpu_start = process_cpu_time();
     let mut spin = 0u64;
-    while std::time::Instant::now() < busy_until {
-        spin = black_box(spin.wrapping_add(1));
+    loop {
+        for _ in 0..10_000 {
+            spin = black_box(spin.wrapping_add(1));
+        }
+        let cpu_elapsed = process_cpu_time().saturating_sub(cpu_start);
+        let wall_elapsed = wall_start.elapsed();
+        let sample = CpuWorkSample {
+            cpu_ms: cpu_elapsed.as_millis(),
+            wall_ms: wall_elapsed.as_millis(),
+        };
+        if cpu_elapsed >= target {
+            return sample;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out after {} ms waiting for {} ms of process CPU time\n{}",
+            sample.wall_ms,
+            target.as_millis(),
+            format_cpu_sample(test_name, None, sample)
+        );
     }
 }
 
@@ -101,6 +197,7 @@ fn the_table_links_a_spawned_child_to_its_parent() {
 /// it does, in milliseconds once converted.
 #[test]
 fn cpu_time_grows_with_the_work_done() {
+    const TEST_NAME: &str = "cpu_time_grows_with_the_work_done";
     let own_pid = std::process::id();
     let own_ticks = || {
         live_process_table()
@@ -110,11 +207,15 @@ fn cpu_time_grows_with_the_work_done() {
             .expect("this process's CPU time is readable")
     };
     let before = own_ticks();
-    spin_for(Duration::from_millis(300));
+    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET);
     let spent_ms = ticks_to_millis(own_ticks()) - ticks_to_millis(before);
-    // Clock ticks are 10 ms on Linux and the spin shares a core with the
-    // rest of the test run, so allow well under the 300 ms spun.
-    assert!(spent_ms >= 100, "{spent_ms} ms");
+    // Clock ticks are 10 ms on Linux and the independent clock counts all
+    // threads in the process, so allow well under the 300 ms target.
+    assert!(
+        spent_ms >= 100,
+        "{spent_ms} ms\n{}",
+        format_cpu_sample(TEST_NAME, Some(spent_ms), sample)
+    );
     assert!(read_process_memory_kb(own_pid).is_some_and(|kb| kb > 0));
 }
 
@@ -151,6 +252,7 @@ async fn a_stale_snapshot_is_scanned_again() {
 /// time fresh.
 #[nativelink_test]
 async fn cpu_time_read_fresh_moves_past_a_held_snapshot() {
+    const TEST_NAME: &str = "cpu_time_read_fresh_moves_past_a_held_snapshot";
     let own_pid = std::process::id();
     let own_ticks = |table: &[(ProcEntry, Option<u64>)]| {
         table
@@ -161,12 +263,16 @@ async fn cpu_time_read_fresh_moves_past_a_held_snapshot() {
     };
     let cache = ProcessTableCache::new(Duration::MAX);
     let before = own_ticks(&cache.current().await);
-    spin_for(Duration::from_millis(300));
+    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET);
     let held = own_ticks(&cache.current().await);
     let fresh = read_process_cpu_ticks(own_pid).expect("this process's CPU time is readable");
     assert_eq!(held, before);
     let spent_ms = ticks_to_millis(fresh) - ticks_to_millis(before);
-    assert!(spent_ms >= 100, "{spent_ms} ms");
+    assert!(
+        spent_ms >= 100,
+        "{spent_ms} ms\n{}",
+        format_cpu_sample(TEST_NAME, Some(spent_ms), sample)
+    );
 }
 
 /// The cheap figure the sampler reads first is never below the exact one,
