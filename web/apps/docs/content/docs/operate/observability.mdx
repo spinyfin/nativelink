@@ -346,14 +346,18 @@ starting point.
 
 `action_cache.hit.output.size` (Prometheus
 `nativelink_action_cache_hit_output_size`) is a histogram of the bytes in each
-successful `GetActionResult` response or `CompletedFromCache` result during
-`Execute`. Its `platform` and `group` labels carry
-the same values as `workload.action.actions`: `platform` is `macos`, `linux` or
+successful `GetActionResult` response or cache hit served during `Execute`. Its
+`platform` and `group` labels carry the same values as `workload.action.actions`: `platform` is `macos`, `linux` or
 `unknown`, and `group` is the action type (`test`, `codesign`, `compile`,
 `link`, `archive`, `generate`, `other` or `unknown`). It uses the same size
 calculation and bucket boundaries as `execution.output.size`, so the two can be
 compared by aggregating each to `le` first. Output directories are excluded
 from both, because sizing them would require reading their `Tree` blobs.
+
+A hit found by the scheduler's cache lookup during `Execute` is recorded once
+for each client served, and clients that share one lookup are labelled from the
+request that started it. If the scheduler's `ac_store` is a `grpc` store, the
+remote server records the hit and the scheduler does not.
 
 ## Queries worth having [#queries-worth-having]
 

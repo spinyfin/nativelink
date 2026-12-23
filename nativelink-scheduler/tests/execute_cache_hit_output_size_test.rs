@@ -1,21 +1,27 @@
 // A separate binary: the hub's instruments bind to the global meter provider on
 // first use, so this must set the recorder before any cache hit or execution.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use metrics_recorder::{Recorder, Sample};
-use nativelink_config::stores::MemorySpec;
+use nativelink_config::stores::{GrpcEndpoint, GrpcSpec, MemorySpec, Retry, StoreType};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
+use nativelink_proto::build::bazel::remote::execution::v2::action_cache_server::{
+    ActionCache, ActionCacheServer,
+};
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    ActionResult as ProtoActionResult, Digest, OutputDirectory, OutputFile, RequestMetadata,
+    ActionResult as ProtoActionResult, Digest, GetActionResultRequest, OutputDirectory, OutputFile,
+    RequestMetadata, UpdateActionResultRequest,
 };
 use nativelink_scheduler::cache_lookup_scheduler::CacheLookupScheduler;
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
+use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
@@ -24,12 +30,16 @@ use nativelink_util::operation_state_manager::{
     UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+use nativelink_util::spawn;
 use nativelink_util::store_trait::{Store, StoreLike};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use opentelemetry::{KeyValue, global};
 use prost::Message;
 use tokio::sync::Notify;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+use tonic::{Request, Response, Status};
 use utils::scheduler_utils::make_base_action_info;
 
 #[path = "../../nativelink-util/tests/metrics_recorder.rs"]
@@ -81,6 +91,51 @@ fn cache_hit_count(recorder: &Recorder) -> f64 {
         .filter(|s| attr(s, "outcome") == "cache_hit")
         .map(|s| s.value)
         .sum()
+}
+
+/// A remote action cache that answers every lookup with one result.
+struct FakeActionCache(ProtoActionResult);
+
+#[tonic::async_trait]
+impl ActionCache for FakeActionCache {
+    async fn get_action_result(
+        &self,
+        _request: Request<GetActionResultRequest>,
+    ) -> Result<Response<ProtoActionResult>, Status> {
+        Ok(Response::new(self.0.clone()))
+    }
+
+    async fn update_action_result(
+        &self,
+        _request: Request<UpdateActionResultRequest>,
+    ) -> Result<Response<ProtoActionResult>, Status> {
+        Err(Status::unimplemented("read-only fake"))
+    }
+}
+
+fn grpc_ac_spec(address: String) -> GrpcSpec {
+    GrpcSpec {
+        instance_name: String::new(),
+        endpoints: vec![GrpcEndpoint {
+            address,
+            tls_config: None,
+            concurrency_limit: None,
+            connect_timeout_s: 0,
+            tcp_keepalive_s: 0,
+            http2_keepalive_interval_s: 0,
+            http2_keepalive_timeout_s: 0,
+        }],
+        store_type: StoreType::Ac,
+        retry: Retry::default(),
+        max_concurrent_requests: 0,
+        connections_per_endpoint: 0,
+        rpc_timeout_s: 0,
+        use_legacy_resource_names: false,
+        headers: HashMap::new(),
+        forward_headers: vec![],
+        experimental_read_batching: None,
+        experimental_remote_cache_compression: Some(false),
+    }
 }
 
 fn baggage_ctx(metadata: &RequestMetadata) -> opentelemetry::Context {
@@ -250,14 +305,35 @@ async fn execute_completed_from_cache_records_hit_size_once_and_no_execution_siz
     assert_eq!(cache_hit_count(&recorder).to_bits(), 1.0f64.to_bits());
     assert_eq!(samples_named(&recorder, "execution.output.size").len(), 1);
 
-    // 3. Two clients sharing one in-flight CacheLookupScheduler lookup:
-    // CacheLookupScheduler returns CompletedFromCache directly without going
-    // through SimpleSchedulerStateManager, so neither cache_hit nor
-    // action_cache.hit.output.size increments (they remain in agreement).
+    // 3. A hit found by CacheLookupScheduler during Execute records one count
+    // and one size sample per client served, with no execution sample.
     let ac_store = Store::new(MemoryStore::new(&MemorySpec::default()));
-    let mock_scheduler = Arc::new(MockActionScheduler::new());
-    let cache_scheduler = CacheLookupScheduler::new(ac_store.clone(), mock_scheduler)?;
-    let shared_info = make_base_action_info(SystemTime::now(), DigestInfo::new([3u8; 32], 10));
+    let cache_scheduler =
+        CacheLookupScheduler::new(ac_store.clone(), Arc::new(MockActionScheduler::new()))?;
+    let single_info = make_base_action_info(SystemTime::now(), DigestInfo::new([3u8; 32], 10));
+    ac_store
+        .update_oneshot(single_info.digest(), cached_proto.encode_to_vec().into())
+        .await?;
+    let result = cache_scheduler
+        .add_action(OperationId::default(), single_info)
+        .with_context(ctx.clone())
+        .await?;
+    assert!(matches!(
+        result.as_state().await?.0.stage,
+        ActionStage::CompletedFromCache(_)
+    ));
+    let hit_sizes = samples_named(&recorder, "action_cache.hit.output.size");
+    assert_eq!(hit_sizes.len(), 2);
+    assert_eq!(
+        hit_sizes[1].value.to_bits(),
+        (expected_bytes as f64).to_bits()
+    );
+    assert_eq!(labels(&hit_sizes[1]), labels(&hit_sizes[0]));
+    assert_eq!(cache_hit_count(&recorder).to_bits(), 2.0f64.to_bits());
+    assert_eq!(samples_named(&recorder, "execution.output.size").len(), 1);
+
+    // 4. Two clients sharing one in-flight lookup are two cache responses.
+    let shared_info = make_base_action_info(SystemTime::now(), DigestInfo::new([4u8; 32], 10));
     ac_store
         .update_oneshot(shared_info.digest(), cached_proto.encode_to_vec().into())
         .await?;
@@ -267,27 +343,55 @@ async fn execute_completed_from_cache_records_hit_size_once_and_no_execution_siz
             .with_context(ctx.clone()),
         cache_scheduler
             .add_action(OperationId::default(), shared_info)
-            .with_context(ctx),
+            .with_context(ctx.clone()),
     );
-    assert!(matches!(
-        res1?.as_state().await?.0.stage,
-        ActionStage::CompletedFromCache(_)
-    ));
-    assert!(matches!(
-        res2?.as_state().await?.0.stage,
-        ActionStage::CompletedFromCache(_)
-    ));
-    assert_eq!(
-        cache_hit_count(&recorder).to_bits(),
-        1.0f64.to_bits(),
-        "CacheLookupScheduler bypasses workload_metrics::cache_hit"
-    );
+    for result in [res1?, res2?] {
+        assert!(matches!(
+            result.as_state().await?.0.stage,
+            ActionStage::CompletedFromCache(_)
+        ));
+    }
     assert_eq!(
         samples_named(&recorder, "action_cache.hit.output.size").len(),
-        1,
-        "hit output-size histogram must stay aligned with cache_hit counter"
+        4
     );
+    assert_eq!(cache_hit_count(&recorder).to_bits(), 4.0f64.to_bits());
     assert_eq!(samples_named(&recorder, "execution.output.size").len(), 1);
+
+    // 5. With a GrpcStore the lookup is a remote GetActionResult, which the
+    // remote server records, so the scheduler records nothing.
+    let listener = TcpIncoming::bind("127.0.0.1:0".parse().expect("socket address"))
+        .expect("bind fake action cache");
+    let port = listener.local_addr().expect("local address").port();
+    let remote = FakeActionCache(cached_proto);
+    let _server = spawn!("fake_action_cache", async move {
+        Server::builder()
+            .add_service(ActionCacheServer::new(remote))
+            .serve_with_incoming(listener)
+            .await
+            .expect("fake action cache server");
+    });
+    let grpc_store = Store::new(GrpcStore::new(&grpc_ac_spec(format!(
+        "http://127.0.0.1:{port}"
+    )))?);
+    let proxy_scheduler =
+        CacheLookupScheduler::new(grpc_store, Arc::new(MockActionScheduler::new()))?;
+    let result = proxy_scheduler
+        .add_action(
+            OperationId::default(),
+            make_base_action_info(SystemTime::now(), DigestInfo::new([5u8; 32], 10)),
+        )
+        .with_context(ctx)
+        .await?;
+    assert!(matches!(
+        result.as_state().await?.0.stage,
+        ActionStage::CompletedFromCache(_)
+    ));
+    assert_eq!(
+        samples_named(&recorder, "action_cache.hit.output.size").len(),
+        4
+    );
+    assert_eq!(cache_hit_count(&recorder).to_bits(), 4.0f64.to_bits());
 
     Ok(())
 }

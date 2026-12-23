@@ -27,9 +27,9 @@ use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier, OperationId,
 };
-use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::metrics::cached_output_bytes;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
@@ -37,6 +37,7 @@ use nativelink_util::origin_event::{
     BAZEL_METADATA_KEY, OriginMetadata, request_metadata_from_baggage,
 };
 use nativelink_util::store_trait::Store;
+use nativelink_util::{background_spawn, workload_metrics};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
@@ -255,6 +256,12 @@ impl CacheLookupScheduler {
                 }
             };
 
+            // A `GrpcStore` lookup is a remote `GetActionResult`, whose server
+            // counts the hit and records its size, so it is not counted again.
+            let count_hit = ac_store
+                .downcast_ref::<GrpcStore>(Some(action_info.unique_qualifier.digest().into()))
+                .is_none();
+
             // Perform cache check.
             let instance_name = action_info.unique_qualifier.instance_name().clone();
             let maybe_action_result = get_action_from_store(
@@ -275,6 +282,7 @@ impl CacheLookupScheduler {
                     let Some(pending_txs) = maybe_pending_txs else {
                         return; // Nobody is waiting for this action anymore.
                     };
+                    let output_bytes = cached_output_bytes(&action_result);
                     let mut action_state = ActionState {
                         client_operation_id: OperationId::default(),
                         stage: ActionStage::CompletedFromCache(action_result),
@@ -303,11 +311,21 @@ impl CacheLookupScheduler {
                     for (client_operation_id, _client_action_info, pending_tx) in pending_txs {
                         action_state.client_operation_id = client_operation_id;
                         // Ignore errors here, as the other end may have hung up.
-                        drop(pending_tx.send(Ok(Box::new(CacheLookupActionStateResult {
-                            action_state: Arc::new(action_state.clone()),
-                            maybe_origin_metadata: maybe_origin_metadata.clone(),
-                            change_called: false,
-                        }))));
+                        let served = pending_tx
+                            .send(Ok(Box::new(CacheLookupActionStateResult {
+                                action_state: Arc::new(action_state.clone()),
+                                maybe_origin_metadata: maybe_origin_metadata.clone(),
+                                change_called: false,
+                            })))
+                            .is_ok();
+                        // Each client served is one cache response.
+                        if served && count_hit {
+                            let metadata = maybe_origin_metadata
+                                .as_ref()
+                                .and_then(|origin| origin.bazel_metadata.as_ref());
+                            workload_metrics::cache_hit(metadata);
+                            workload_metrics::cache_hit_output_size(metadata, output_bytes);
+                        }
                     }
                     return;
                 }
