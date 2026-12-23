@@ -161,6 +161,19 @@
               // modifications above.
               OSFamily: "exact",
               "container-image": "priority",
+              // Required by spot_spillover below. Every static worker declares
+              // worker_tier=local, local_only=1 and its worker-host.
+              worker_tier: "exact",
+              local_only: "exact",
+              "worker-host": "exact",
+            },
+
+            // Linux test spillover to Azure Spot workers, switched off: a Spot
+            // worker may register, and is given nothing.
+            spot_spillover: {
+              enabled: false,
+              spot_hosts: ["azurespotalpha", "azurespotbravo"],
+              quarantine_on_connect: true,
             },
 
             // Every timeout below is written out, including the ones that equal
