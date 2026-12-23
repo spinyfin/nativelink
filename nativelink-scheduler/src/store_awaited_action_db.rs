@@ -653,7 +653,7 @@ impl SchedulerIndexProvider for SearchStateToAwaitedAction {
     const KEY_PREFIX: &'static str = OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX;
     const INDEX_NAME: &'static str = "state";
     const MAYBE_SORT_KEY: Option<&'static str> = Some("sort_key");
-    // The matcher walks the queue highest priority first, oldest first,
+    // The queue index is read highest priority first, oldest first,
     // which is descending over the packed sort key (see
     // `AwaitedActionSortKey`). The memory backend does the same with
     // `.rev()` over its `BTreeSet`.

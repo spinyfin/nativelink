@@ -58,8 +58,9 @@ pub async fn queued_demand(scheduler: &dyn ClientStateManager) -> Result<Vec<Que
     let mut stream = scheduler
         .filter_operations(OperationFilter {
             stages: OperationStageFlags::Queued,
-            // The Redis backend serves the queue in one direction only, the
-            // matcher's: highest priority first, then oldest.
+            // The Redis backend serves the queue index in one direction only,
+            // descending, so ask for that. The order of the result is the one
+            // documented above.
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         })

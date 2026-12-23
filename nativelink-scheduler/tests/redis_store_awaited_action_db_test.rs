@@ -1087,15 +1087,30 @@ async fn join_raises_queued_priority_and_the_bypass_bound_orders_overdue_first()
         .await?;
     assert_eq!(order().await?, [(20, 1_000_000), (10, 1_001_000)]);
 
-    // A and B are now past the bound, so they stay ahead of a newer action of
-    // higher priority than either, oldest first.
+    MockClock::advance(Duration::from_secs(1));
+    let _d = scheduler
+        .add_action(OperationId::from("d"), queued_now(4, 50))
+        .await?;
+    assert_eq!(
+        order().await?,
+        [(50, 1_003_000), (20, 1_000_000), (10, 1_001_000)]
+    );
+
+    // A, B and D are now past the bound. Among themselves they run oldest
+    // first, although D has the highest priority, and all three stay ahead of
+    // a newer action that is not yet overdue.
     MockClock::advance(Duration::from_mins(5));
     let _c = scheduler
         .add_action(OperationId::from("c"), queued_now(3, 30))
         .await?;
     assert_eq!(
         order().await?,
-        [(20, 1_000_000), (10, 1_001_000), (30, 1_302_000)]
+        [
+            (20, 1_000_000),
+            (10, 1_001_000),
+            (50, 1_003_000),
+            (30, 1_303_000)
+        ]
     );
     Ok(())
 }

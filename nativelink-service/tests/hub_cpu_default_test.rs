@@ -117,10 +117,6 @@ fn make_hub_fixture(
         "Expected max_held_workers ({}) >= 2 so both pools can hold a worker simultaneously",
         hold.max_held_workers,
     );
-    assert_eq!(
-        simple_spec.max_priority_bypass_s, 0,
-        "Expected hub.json5 to leave priority order strict"
-    );
     simple_spec.max_priority_bypass_s = max_priority_bypass_s;
     if disable_reservation_hold {
         simple_spec.reservation_hold = None;

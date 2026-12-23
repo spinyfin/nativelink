@@ -108,7 +108,7 @@ default nothing else does either: a client that submits everything at priority
 1000 starves a client at priority 0 indefinitely.
 
 **`max_priority_bypass_s`** bounds that. Off by default; when set, an action
-that has been queued longer than this many seconds is listed ahead of every
+that has been queued for at least this many seconds is listed ahead of every
 action that has not, oldest first, whatever their priorities. The scheduler
 applies it to each listing of the queue rather than to the stored key, so
 matching, reservation holds and the admin queue listing agree.

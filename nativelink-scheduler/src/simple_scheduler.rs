@@ -804,7 +804,8 @@ impl SimpleScheduler {
         }
 
         /// Actions this pass read that found no room, in the order the
-        /// queue listed them: highest priority first, then oldest. That is
+        /// queue listed them: any past `max_priority_bypass_s` oldest first,
+        /// then highest priority and then oldest. That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
