@@ -56,6 +56,7 @@ if [[ "$platform" == linux ]]; then
     //nativelink-scheduler:integration_tests/workload_completion_test_test
     //nativelink-scheduler:integration_tests/execution_active_count_test_test
     //nativelink-scheduler:integration_tests/simple_scheduler_state_manager_test_test
+    //nativelink-scheduler:integration_tests/redis_store_awaited_action_db_test_test
     //nativelink-scheduler:integration_tests/spot_spillover_test_test
     //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
     //nativelink-service:integration_tests/ac_server_test_test
@@ -83,6 +84,7 @@ else
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} \
     //:nativelink_test //:nativelink_signal_test \
     //nativelink-config:integration_tests/json5_test_test \
+    //nativelink-scheduler:integration_tests/redis_store_awaited_action_db_test_test \
     //nativelink-scheduler:integration_tests/spot_spillover_test_test \
     //nativelink-service:integration_tests/hub_cpu_default_test_test \
     //nativelink-service:integration_tests/spot_spillover_execution_test_test \
