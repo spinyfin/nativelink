@@ -153,15 +153,41 @@ async fn add_test_worker(
     os_family: &str,
     slots: u64,
 ) -> Result<(WorkerId, mpsc::Receiver<UpdateForWorker>), Error> {
-    let worker_id = WorkerId(format!("{host_name}-fixture"));
     let mut raw_props = HashMap::from([
         ("cpu_count".to_string(), slots.to_string()),
         ("OSFamily".to_string(), os_family.to_string()),
         ("worker-host".to_string(), host_name.to_string()),
+        ("worker_tier".to_string(), "local".to_string()),
+        ("local_only".to_string(), "1".to_string()),
     ]);
     if os_family == "macos" {
         raw_props.insert("container-image".to_string(), String::new());
     }
+    register_worker(fixture, host_name, raw_props, slots).await
+}
+
+/// Registers a Spot worker as an Azure VM does: Linux, and no `local_only`.
+async fn add_spot_worker(
+    fixture: &HubFixture,
+    host_name: &str,
+    slots: u64,
+) -> Result<(WorkerId, mpsc::Receiver<UpdateForWorker>), Error> {
+    let raw_props = HashMap::from([
+        ("cpu_count".to_string(), slots.to_string()),
+        ("OSFamily".to_string(), "linux".to_string()),
+        ("worker-host".to_string(), host_name.to_string()),
+        ("worker_tier".to_string(), "spot".to_string()),
+    ]);
+    register_worker(fixture, host_name, raw_props, slots).await
+}
+
+async fn register_worker(
+    fixture: &HubFixture,
+    host_name: &str,
+    raw_props: HashMap<String, String>,
+    slots: u64,
+) -> Result<(WorkerId, mpsc::Receiver<UpdateForWorker>), Error> {
+    let worker_id = WorkerId(format!("{host_name}-fixture"));
     let props = fixture
         .workers
         .get_platform_property_manager()
@@ -956,5 +982,94 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
         drop(keepalive);
     }
 
+    Ok(())
+}
+
+#[nativelink_test]
+async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> {
+    let modifier_spec = load_hub_modifier_spec()?;
+    let SchedulerSpec::Simple(simple_spec) = *modifier_spec.scheduler else {
+        return Err(make_err!(
+            Code::Internal,
+            "Expected property_modifier to wrap a simple scheduler"
+        ));
+    };
+    let spillover = simple_spec
+        .spot_spillover
+        .err_tip(|| "Expected MAIN_SCHEDULER to configure spot_spillover")?;
+    assert!(!spillover.enabled);
+
+    let fixture = make_hub_fixture(Some(100_000), false)?;
+    assert!(!fixture.workers.spot_spillover_enabled().await);
+    let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "headcrash", "linux", 1).await?;
+    let (_mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 1).await?;
+    let (_alpha_id, mut rx_alpha) = add_spot_worker(&fixture, "azurespotalpha", 1).await?;
+    let (_bravo_id, mut rx_bravo) = add_spot_worker(&fixture, "azurespotbravo", 1).await?;
+
+    // These two fill the static workers for the rest of the test.
+    let _untagged = submit_action(&fixture, 1, &[]).await?;
+    let start_mac = recv_start_action(&mut rx_mac);
+    assert_eq!(start_property(&start_mac, "OSFamily"), Some("macos"));
+    let _linux = submit_action(&fixture, 2, &[("OSFamily", "linux")]).await?;
+    let start_linux = recv_start_action(&mut rx_linux);
+    assert_eq!(start_property(&start_linux, "OSFamily"), Some("linux"));
+
+    // Release one host from quarantine, so only the switch holds it back.
+    fixture
+        .workers
+        .set_spot_worker_quarantine("azurespotalpha", false)
+        .await?;
+    assert!(
+        !fixture
+            .workers
+            .is_spot_worker_quarantined("azurespotalpha")
+            .await
+    );
+    assert!(
+        fixture
+            .workers
+            .is_spot_worker_quarantined("azurespotbravo")
+            .await
+    );
+
+    let eligible = submit_action(
+        &fixture,
+        3,
+        &[("OSFamily", "linux"), ("spot_eligible", "1")],
+    )
+    .await?;
+    let ordinary = submit_action(&fixture, 4, &[("OSFamily", "linux")]).await?;
+    let eligible_on_alpha = submit_action(
+        &fixture,
+        5,
+        &[
+            ("OSFamily", "linux"),
+            ("spot_eligible", "1"),
+            ("worker-host", "azurespotalpha"),
+        ],
+    )
+    .await?;
+    let ordinary_on_bravo = submit_action(
+        &fixture,
+        6,
+        &[("OSFamily", "linux"), ("worker-host", "azurespotbravo")],
+    )
+    .await?;
+    for listener in [&eligible, &ordinary, &eligible_on_alpha, &ordinary_on_bravo] {
+        assert_eq!(stage_of(listener.as_ref()).await?, ActionStage::Queued);
+    }
+    assert_no_worker_msg(&mut rx_alpha);
+    assert_no_worker_msg(&mut rx_bravo);
+
+    // Control: with the switch on, the released host takes eligible work, and
+    // the quarantined host still gets none.
+    fixture.workers.set_spot_spillover_enabled(true).await?;
+    fixture.inner.do_try_match_for_test().await?;
+    let start_alpha = recv_start_action(&mut rx_alpha);
+    assert_eq!(start_property(&start_alpha, "OSFamily"), Some("linux"));
+    assert_no_worker_msg(&mut rx_bravo);
+    for listener in [&ordinary, &ordinary_on_bravo] {
+        assert_eq!(stage_of(listener.as_ref()).await?, ActionStage::Queued);
+    }
     Ok(())
 }
