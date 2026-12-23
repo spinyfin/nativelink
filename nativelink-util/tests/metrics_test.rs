@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nativelink_proto::build::bazel::remote::execution::v2::{
+    ActionResult as ProtoActionResult, Digest, OutputFile,
+};
 use nativelink_util::action_messages::{
     ActionResult, ActionStage, ExecutionMetadata, FileInfo, NameOrPath,
 };
@@ -19,13 +22,13 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::metrics::{
     AGE_BUCKET_LABELS, AgeBuckets, CACHE_METRICS, CacheMetricAttrs, EXECUTION_METRICS,
     ExecutionMetricAttrs, ExecutionStage, WORKER_METRICS, WorkerDisconnectReason,
-    execution_output_bytes, make_execution_attributes, peak_memory_sample, pool_available_sample,
-    record_cache_entries_delta, record_completed_execution_metrics, record_connection_acquired,
-    record_connection_reconnect, record_executing_ages, record_execution_cpu_time,
-    record_execution_peak_memory, record_health_check, record_matching_pass, record_queue_ages,
-    record_rpc_served, record_store_tier_io, record_store_tier_read, record_worker_connected,
-    record_worker_disconnected, record_worker_keepalive, record_worker_state, saturating_i64,
-    split_grpc_path,
+    cached_output_bytes, execution_output_bytes, make_execution_attributes, peak_memory_sample,
+    pool_available_sample, record_cache_entries_delta, record_completed_execution_metrics,
+    record_connection_acquired, record_connection_reconnect, record_executing_ages,
+    record_execution_cpu_time, record_execution_peak_memory, record_health_check,
+    record_matching_pass, record_queue_ages, record_rpc_served, record_store_tier_io,
+    record_store_tier_read, record_worker_connected, record_worker_disconnected,
+    record_worker_keepalive, record_worker_state, saturating_i64, split_grpc_path,
 };
 use opentelemetry::KeyValue;
 
@@ -228,6 +231,47 @@ fn execution_output_bytes_sums_files_and_streams() {
         ..ActionResult::default()
     };
     assert_eq!(execution_output_bytes(&result), 1000 + 234 + 10 + 20);
+    // The cache-hit histogram sizes the stored form of the same result.
+    let stored = ProtoActionResult {
+        output_files: result
+            .output_files
+            .iter()
+            .map(|f| OutputFile {
+                digest: Some(f.digest.into()),
+                ..Default::default()
+            })
+            .collect(),
+        stdout_digest: Some(result.stdout_digest.into()),
+        stderr_digest: Some(result.stderr_digest.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        cached_output_bytes(&stored),
+        execution_output_bytes(&result)
+    );
+}
+
+#[test]
+fn cached_output_bytes_tolerates_client_supplied_digests() {
+    let digest = |size_bytes| {
+        Some(Digest {
+            hash: String::new(),
+            size_bytes,
+        })
+    };
+    assert_eq!(cached_output_bytes(&ProtoActionResult::default()), 0);
+    let result = ProtoActionResult {
+        output_files: vec![
+            OutputFile {
+                digest: digest(i64::MAX),
+                ..Default::default()
+            };
+            3
+        ],
+        stdout_digest: digest(-1),
+        ..Default::default()
+    };
+    assert_eq!(cached_output_bytes(&result), 1 << 50);
 }
 
 #[test]
