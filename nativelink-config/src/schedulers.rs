@@ -859,7 +859,7 @@ pub struct SpotSpilloverSpec {
     pub quarantined_hosts: Vec<String>,
 
     /// Automatically place a Spot `worker-host` into quarantine whenever any
-    /// WorkerId for that host connects (initial boot, same-ID reconnect, or a
+    /// `WorkerId` for that host connects (initial boot, same-ID reconnect, or a
     /// replacement VM overlapping the previous connection's `worker_timeout`
     /// window). Ordinary spillover stays blocked until a passing host-pinned
     /// probe and explicit release. Connecting also releases reservation holds
