@@ -998,13 +998,27 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
         .spot_spillover
         .err_tip(|| "Expected MAIN_SCHEDULER to configure spot_spillover")?;
     assert!(!spillover.enabled);
+    let [spot_alpha, spot_bravo] = spillover.spot_hosts.as_slice() else {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "Expected spot_spillover.spot_hosts to contain exactly two hosts, got {:?}",
+            spillover.spot_hosts
+        ));
+    };
+    if spot_alpha == spot_bravo {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "Expected spot_spillover.spot_hosts to contain two distinct hosts, got {:?}",
+            spillover.spot_hosts
+        ));
+    }
 
     let fixture = make_hub_fixture(Some(100_000), false)?;
     assert!(!fixture.workers.spot_spillover_enabled().await);
     let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "headcrash", "linux", 1).await?;
     let (_mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 1).await?;
-    let (_alpha_id, mut rx_alpha) = add_spot_worker(&fixture, "azurespotalpha", 1).await?;
-    let (_bravo_id, mut rx_bravo) = add_spot_worker(&fixture, "azurespotbravo", 1).await?;
+    let (_alpha_id, mut rx_alpha) = add_spot_worker(&fixture, spot_alpha, 1).await?;
+    let (_bravo_id, mut rx_bravo) = add_spot_worker(&fixture, spot_bravo, 1).await?;
 
     // These two fill the static workers for the rest of the test.
     let _untagged = submit_action(&fixture, 1, &[]).await?;
@@ -1017,20 +1031,10 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
     // Release one host from quarantine, so only the switch holds it back.
     fixture
         .workers
-        .set_spot_worker_quarantine("azurespotalpha", false)
+        .set_spot_worker_quarantine(spot_alpha, false)
         .await?;
-    assert!(
-        !fixture
-            .workers
-            .is_spot_worker_quarantined("azurespotalpha")
-            .await
-    );
-    assert!(
-        fixture
-            .workers
-            .is_spot_worker_quarantined("azurespotbravo")
-            .await
-    );
+    assert!(!fixture.workers.is_spot_worker_quarantined(spot_alpha).await);
+    assert!(fixture.workers.is_spot_worker_quarantined(spot_bravo).await);
 
     let eligible = submit_action(
         &fixture,
@@ -1045,14 +1049,14 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
         &[
             ("OSFamily", "linux"),
             ("spot_eligible", "1"),
-            ("worker-host", "azurespotalpha"),
+            ("worker-host", spot_alpha.as_str()),
         ],
     )
     .await?;
     let ordinary_on_bravo = submit_action(
         &fixture,
         6,
-        &[("OSFamily", "linux"), ("worker-host", "azurespotbravo")],
+        &[("OSFamily", "linux"), ("worker-host", spot_bravo.as_str())],
     )
     .await?;
     for listener in [&eligible, &ordinary, &eligible_on_alpha, &ordinary_on_bravo] {
