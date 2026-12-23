@@ -47,7 +47,9 @@ fn spawn_idle_child() -> Child {
 }
 
 const CPU_WORK_TARGET: Duration = Duration::from_millis(300);
-const SPIN_DEADLINE: Duration = Duration::from_mins(1);
+/// Kept well under the target's 60 s Bazel timeout, which counts from process
+/// start, so that a stalled spin reports its sample before Bazel kills it.
+const SPIN_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 struct CpuWorkSample {
@@ -122,8 +124,13 @@ fn format_cpu_sample(test_name: &str, code_cpu_ms: Option<u64>, sample: CpuWorkS
 
 /// Keeps this thread busy until the process has consumed `target` of CPU time
 /// according to an OS clock independent of `process_table`, failing after
-/// `SPIN_DEADLINE` of wall-clock time.
-fn spin_for_cpu_time(test_name: &str, target: Duration) -> CpuWorkSample {
+/// `SPIN_DEADLINE` of wall-clock time. `code_cpu_ms` reads the figure from the
+/// code under test, and is only called to report that failure.
+fn spin_for_cpu_time(
+    test_name: &str,
+    target: Duration,
+    code_cpu_ms: impl FnOnce() -> Option<u64>,
+) -> CpuWorkSample {
     let wall_start = std::time::Instant::now();
     let deadline = wall_start + SPIN_DEADLINE;
     let cpu_start = process_cpu_time();
@@ -146,7 +153,7 @@ fn spin_for_cpu_time(test_name: &str, target: Duration) -> CpuWorkSample {
             "timed out after {} ms waiting for {} ms of process CPU time\n{}",
             sample.wall_ms,
             target.as_millis(),
-            format_cpu_sample(test_name, None, sample)
+            format_cpu_sample(test_name, code_cpu_ms(), sample)
         );
     }
 }
@@ -204,19 +211,25 @@ fn cpu_time_grows_with_the_work_done() {
             .into_iter()
             .find(|(entry, _)| entry.pid == own_pid)
             .and_then(|(_, ticks)| ticks)
-            .expect("this process's CPU time is readable")
     };
-    let before = own_ticks();
-    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET);
-    let spent_ms = ticks_to_millis(own_ticks()) - ticks_to_millis(before);
+    let before = own_ticks().expect("this process's CPU time is readable");
+    let spent_since_before =
+        |ticks: u64| ticks_to_millis(ticks).saturating_sub(ticks_to_millis(before));
+    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET, || {
+        own_ticks().map(spent_since_before)
+    });
+    let spent_ms = own_ticks().map(spent_since_before);
+    let cpu_sample = format_cpu_sample(TEST_NAME, spent_ms, sample);
+    let spent_ms =
+        spent_ms.unwrap_or_else(|| panic!("this process's CPU time is readable\n{cpu_sample}"));
     // Clock ticks are 10 ms on Linux and the independent clock counts all
     // threads in the process, so allow well under the 300 ms target.
+    assert!(spent_ms >= 100, "{spent_ms} ms\n{cpu_sample}");
+    let memory_kb = read_process_memory_kb(own_pid);
     assert!(
-        spent_ms >= 100,
-        "{spent_ms} ms\n{}",
-        format_cpu_sample(TEST_NAME, Some(spent_ms), sample)
+        memory_kb.is_some_and(|kb| kb > 0),
+        "{memory_kb:?}\n{cpu_sample}"
     );
-    assert!(read_process_memory_kb(own_pid).is_some_and(|kb| kb > 0));
 }
 
 /// Samplers that ask at once while no snapshot is fresh share the one scan
@@ -259,20 +272,25 @@ async fn cpu_time_read_fresh_moves_past_a_held_snapshot() {
             .iter()
             .find(|(entry, _)| entry.pid == own_pid)
             .and_then(|(_, ticks)| *ticks)
-            .expect("this process's CPU time is in the snapshot")
     };
     let cache = ProcessTableCache::new(Duration::MAX);
-    let before = own_ticks(&cache.current().await);
-    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET);
+    let before =
+        own_ticks(&cache.current().await).expect("this process's CPU time is in the snapshot");
+    let spent_since_before =
+        |ticks: u64| ticks_to_millis(ticks).saturating_sub(ticks_to_millis(before));
+    let sample = spin_for_cpu_time(TEST_NAME, CPU_WORK_TARGET, || {
+        read_process_cpu_ticks(own_pid).map(spent_since_before)
+    });
     let held = own_ticks(&cache.current().await);
-    let fresh = read_process_cpu_ticks(own_pid).expect("this process's CPU time is readable");
-    assert_eq!(held, before);
-    let spent_ms = ticks_to_millis(fresh) - ticks_to_millis(before);
-    assert!(
-        spent_ms >= 100,
-        "{spent_ms} ms\n{}",
-        format_cpu_sample(TEST_NAME, Some(spent_ms), sample)
-    );
+    let fresh = read_process_cpu_ticks(own_pid);
+    let spent_ms = fresh.map(spent_since_before);
+    let cpu_sample = format_cpu_sample(TEST_NAME, spent_ms, sample);
+    let held =
+        held.unwrap_or_else(|| panic!("this process's CPU time is in the snapshot\n{cpu_sample}"));
+    let spent_ms =
+        spent_ms.unwrap_or_else(|| panic!("this process's CPU time is readable\n{cpu_sample}"));
+    assert_eq!(held, before, "{cpu_sample}");
+    assert!(spent_ms >= 100, "{spent_ms} ms\n{cpu_sample}");
 }
 
 /// The cheap figure the sampler reads first is never below the exact one,
