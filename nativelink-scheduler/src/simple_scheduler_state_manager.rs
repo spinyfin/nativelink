@@ -218,15 +218,18 @@ fn record_execution_metrics(awaited_action: &AwaitedAction, is_retry: bool) {
                 priority,
             );
         }
-        ActionStage::CompletedFromCache(_) => {
+        ActionStage::CompletedFromCache(action_result) => {
             completion_attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
             EXECUTION_METRICS
                 .execution_completed_count
                 .add(1, &completion_attrs);
-            nativelink_util::workload_metrics::cache_hit(
-                awaited_action
-                    .maybe_origin_metadata()
-                    .and_then(|origin| origin.bazel_metadata.as_ref()),
+            let metadata = awaited_action
+                .maybe_origin_metadata()
+                .and_then(|origin| origin.bazel_metadata.as_ref());
+            nativelink_util::workload_metrics::cache_hit(metadata);
+            nativelink_util::workload_metrics::cache_hit_output_size(
+                metadata,
+                nativelink_util::metrics::cached_output_bytes(action_result),
             );
         }
         _ => {}

@@ -703,7 +703,7 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
 
         action_cache_hit_output_size: meter
             .u64_histogram("action_cache.hit.output.size")
-            .with_description("Bytes of output files, stdout and stderr per successful GetActionResult response; output directories are not counted")
+            .with_description("Bytes of output files, stdout and stderr per successful GetActionResult response or CompletedFromCache result during Execute; output directories are not counted")
             .with_unit("By")
             .with_boundaries(OUTPUT_SIZE_BOUNDARIES.to_vec())
             .build(),

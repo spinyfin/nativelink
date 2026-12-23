@@ -346,7 +346,8 @@ starting point.
 
 `action_cache.hit.output.size` (Prometheus
 `nativelink_action_cache_hit_output_size`) is a histogram of the bytes in each
-successful `GetActionResult` response. Its `platform` and `group` labels carry
+successful `GetActionResult` response or `CompletedFromCache` result during
+`Execute`. Its `platform` and `group` labels carry
 the same values as `workload.action.actions`: `platform` is `macos`, `linux` or
 `unknown`, and `group` is the action type (`test`, `codesign`, `compile`,
 `link`, `archive`, `generate`, `other` or `unknown`). It uses the same size
