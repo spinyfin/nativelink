@@ -2201,6 +2201,7 @@ async fn run_background_cold_scan<Fe: FileEntry>(
     if completed_all {
         store.persist_index_after_cold_scan().await;
     }
+    store.post_scan_index_persist_tx.send_replace(true);
 }
 
 async fn cold_scan_inner<Fe: FileEntry>(
@@ -2593,6 +2594,10 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     has_persisted_snapshot: AtomicBool,
     cold_scan_tracker: Arc<ColdScanTracker>,
     startup_done_tx: watch::Sender<bool>,
+    /// Set when `persist_index_after_cold_scan` returns, or when startup
+    /// does not run a cold-scan persist. Tests wait on this instead of
+    /// sleeping after the index file appears.
+    post_scan_index_persist_tx: watch::Sender<bool>,
     shutdown_requested: Arc<AtomicBool>,
     startup_removed: parking_lot::Mutex<HashSet<StoreKey<'static>>>,
     /// `(key, generation)` of every `emplace_file` between publishing its file
@@ -2898,6 +2903,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         };
 
         let (startup_done_tx, _) = watch::channel(is_startup_done);
+        let (post_scan_index_persist_tx, _) = watch::channel(!is_cold_scan);
         let has_snapshot = initial_snapshot.is_some();
         let store = Arc::new_cyclic(|weak_self| Self {
             shared_context,
@@ -2915,6 +2921,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             has_persisted_snapshot: AtomicBool::new(has_snapshot),
             cold_scan_tracker: Arc::new(ColdScanTracker::new(is_cold_scan)),
             startup_done_tx,
+            post_scan_index_persist_tx,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             startup_removed: parking_lot::Mutex::new(HashSet::new()),
             live_emplaced: parking_lot::Mutex::new(HashSet::new()),
@@ -2980,6 +2987,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     pub async fn wait_for_background_scan(&self) {
         let mut rx = self.startup_done_tx.subscribe();
         drop(rx.wait_for(|done| *done).await);
+    }
+
+    /// Waits until the post-cold-scan index persist has finished, including
+    /// publishing or invalidating `live_index_valid`.
+    pub async fn wait_for_post_scan_index_persist(&self) {
+        let mut rx = self.post_scan_index_persist_tx.subscribe();
+        drop(rx.wait_for(|done| *done).await);
+    }
+
+    pub fn live_index_is_valid(&self) -> bool {
+        self.live_index_valid.load(Ordering::SeqCst)
+    }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::SeqCst)
     }
 
     fn bump_generation_above(&self, seen_generation: u64) {

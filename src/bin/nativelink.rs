@@ -186,11 +186,22 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // SIGINT takes the SIGTERM path: a worker stopped from a terminal
     // drains like one stopped by its supervisor. A second SIGINT during
     // the drain exits at once, for the operator who meant it.
+    //
+    // `signal()` installs the process handlers. Register them before
+    // `inner_main` can listen; a spawned task that calls `signal()` after
+    // startup continues leaves a window where SIGTERM uses the default
+    // action and the process dies without 143.
+    #[cfg(target_family = "unix")]
+    let (mut sigterm, mut sigint) = {
+        let _enter = runtime.enter();
+        (
+            signal(SignalKind::terminate()).expect("Failed to listen to SIGTERM"),
+            signal(SignalKind::interrupt()).expect("Failed to listen to SIGINT"),
+        )
+    };
     #[cfg(target_family = "unix")]
     #[expect(clippy::disallowed_methods, reason = "signal handler on main runtime")]
     runtime.spawn(async move {
-        let mut sigterm = signal(SignalKind::terminate()).expect("Failed to listen to SIGTERM");
-        let mut sigint = signal(SignalKind::interrupt()).expect("Failed to listen to SIGINT");
         let exit_code = tokio::select! {
             _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); 143 }
             _ = sigint.recv() => { warn!("Process terminated via SIGINT, draining; send it again to exit at once"); 130 }
