@@ -31,9 +31,9 @@ use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_store::filesystem_store::{
-    DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath, FileEntry, FileEntryImpl, FileType,
-    FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2, check_duplicate_files,
-    key_and_generation_from_file_v2, make_temp_key,
+    DEFAULT_EAGER_SCAN_MAX_ENTRIES, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath, FileEntry,
+    FileEntryImpl, FileType, FilesystemStore, FilesystemStoreTestHooks, Generation, STR_FOLDER_V1,
+    STR_FOLDER_V2, check_duplicate_files, key_and_generation_from_file_v2, make_temp_key,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -2123,6 +2123,341 @@ async fn stale_blob_entry_is_dropped_when_its_variant_cannot_be_built() -> Resul
     store.update_oneshot(digest, VALUE1.into()).await?;
     let variant_path = store.get_executable_hardlink_source(&digest).await?;
     assert_eq!(std::fs::read(&variant_path)?, VALUE1.as_bytes());
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+struct ReleaseHookOnDrop<F: FnOnce()>(Option<F>);
+
+#[cfg(target_family = "unix")]
+impl<F: FnOnce()> Drop for ReleaseHookOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+#[cfg(target_family = "unix")]
+async fn poll_until_lock_entered<F: Future>(
+    mut fut: core::pin::Pin<&mut F>,
+    hooks: &FilesystemStoreTestHooks,
+    expected_entering: u64,
+) -> Option<F::Output> {
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        if hooks.executable_lock_entering_count() >= expected_entering {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Cancelling the caller whose `spawn_blocking` task is mid-copy must not
+/// release the per-digest lock until that blocking copy finishes. Otherwise
+/// queued waiters wake while `<variant>.tmp` is still on disk with mode 0o444,
+/// try to open it for writing, and fail with `PermissionDenied` (`EACCES`).
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn cancelled_executable_variant_copy_keeps_claim_for_waiters() -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let content_path = make_temp_path("content_path_cancel_exec_copy");
+    let temp_path = make_temp_path("temp_path_cancel_exec_copy");
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let hooks = FilesystemStoreTestHooks::default();
+    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path,
+            ..Default::default()
+        },
+        DEFAULT_EAGER_SCAN_MAX_ENTRIES,
+        hooks.clone(),
+    )
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+
+    hooks.hold_executable_variant_after_copy();
+    let mut release_after_copy = ReleaseHookOnDrop(Some({
+        let hooks = hooks.clone();
+        move || hooks.release_executable_variant_after_copy()
+    }));
+
+    // Start caller 1 and pause its `spawn_blocking` copy right after
+    // `std::fs::copy` creates `<variant>.tmp` with mode 0o444.
+    let mut caller1 = Box::pin(store.get_executable_hardlink_source(&digest));
+    tokio::select! {
+        res = caller1.as_mut() => {
+            panic!("caller1 must pause in after-copy hook, got {res:?}");
+        }
+        () = hooks.wait_until_executable_variant_after_copy_paused() => {}
+    }
+    assert_eq!(hooks.executable_lock_entering_count(), 1);
+    assert_eq!(hooks.executable_lock_acquired_count(), 1);
+
+    // Queue two waiters on the same digest while caller 1's copy is in progress.
+    let mut waiter2 = Box::pin(store.get_executable_hardlink_source(&digest));
+    let mut waiter3 = Box::pin(store.get_executable_hardlink_source(&digest));
+    assert_eq!(
+        poll_until_lock_entered(waiter2.as_mut(), &hooks, 2).await,
+        None
+    );
+    assert_eq!(
+        poll_until_lock_entered(waiter3.as_mut(), &hooks, 3).await,
+        None
+    );
+    assert_eq!(hooks.executable_lock_acquired_count(), 1);
+
+    // Cancel caller 1 mid-copy.
+    drop(caller1);
+
+    // Poll waiter2 once. If the lock remained owned by the detached copy,
+    // waiter2 is still parked on the lock (`acquired_count == 1`), so we can
+    // release the copy hook and let all waiters observe the finished variant.
+    // If the lock was prematurely released on cancellation, `acquired_count`
+    // advances while the first copy is still paused, reproducing the overlap
+    // against `<variant>.tmp`.
+    let waiter2_early = poll!(waiter2.as_mut());
+    if hooks.executable_lock_acquired_count() > 1 {
+        let res2 = match waiter2_early {
+            Poll::Ready(res) => res,
+            Poll::Pending => waiter2.await,
+        };
+        let res3 = waiter3.await;
+        if let Some(release) = release_after_copy.0.take() {
+            release();
+        }
+        res2?;
+        res3?;
+        unreachable!("acquiring the lock while the first copy was paused must not succeed");
+    }
+
+    assert!(waiter2_early.is_pending());
+    if let Some(release) = release_after_copy.0.take() {
+        release();
+    }
+
+    let path2 = waiter2.await?;
+    let path3 = waiter3.await?;
+    assert_eq!(path2, path3);
+    assert_eq!(
+        hooks.executable_variant_copy_count(),
+        1,
+        "waiters must reuse the single finished copy without re-copying"
+    );
+    let meta = fs::metadata(&path2).await?;
+    assert_eq!(meta.mode() & 0o777, 0o555);
+    assert_eq!(
+        read_file_contents(path2.as_os_str()).await?,
+        VALUE1.as_bytes()
+    );
+    assert_eq!(store.executable_lock_count_for_test(), 0);
+    Ok(())
+}
+
+/// Failing a variant attempt while another caller is queued on the per-digest
+/// lock must not evict the lock entry from `executable_locks`. Otherwise a
+/// newcomer creates a second live lock for the same digest and runs alongside
+/// the queued waiter's in-progress copy, hitting `<variant>.tmp` with `EACCES`.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn failed_executable_variant_lookup_keeps_single_lock_for_waiters_and_newcomers()
+-> Result<(), Error> {
+    let content_path = make_temp_path("content_path_early_unlock_exec");
+    let temp_path = make_temp_path("temp_path_early_unlock_exec");
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let hooks = FilesystemStoreTestHooks::default();
+    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path,
+            ..Default::default()
+        },
+        DEFAULT_EAGER_SCAN_MAX_ENTRIES,
+        hooks.clone(),
+    )
+    .await?;
+
+    // Cold cache: caller 1 enters `create_executable_variant` before the CAS
+    // blob is populated (as `get_executable_hardlink_sources` does on a cold
+    // worker) and pauses before resolving the missing blob.
+    hooks.hold_executable_variant_before_resolve();
+    let mut release_before_resolve = ReleaseHookOnDrop(Some({
+        let hooks = hooks.clone();
+        move || hooks.release_executable_variant_before_resolve()
+    }));
+
+    let mut caller1 = Box::pin(store.get_executable_hardlink_source(&digest));
+    tokio::select! {
+        res = caller1.as_mut() => {
+            panic!("caller1 must pause in before-resolve hook, got {res:?}");
+        }
+        () = hooks.wait_until_executable_variant_before_resolve_paused() => {}
+    }
+
+    // Queue waiter 2 on the same lock before caller 1 fails.
+    let mut waiter2 = Box::pin(store.get_executable_hardlink_source(&digest));
+    assert_eq!(
+        poll_until_lock_entered(waiter2.as_mut(), &hooks, 2).await,
+        None
+    );
+    assert_eq!(hooks.executable_lock_acquired_count(), 1);
+
+    // Let caller 1 fail with NotFound while waiter 2 is still queued.
+    if let Some(release) = release_before_resolve.0.take() {
+        release();
+    }
+    let err1 = caller1
+        .await
+        .expect_err("caller1 must fail because the CAS blob is not populated yet");
+    assert_eq!(err1.code, Code::NotFound, "{err1:?}");
+
+    // Populate the CAS blob and let waiter 2 run into the copy and pause right
+    // after `<variant>.tmp` (0o444) is created.
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    hooks.hold_executable_variant_after_copy();
+    let mut release_after_copy = ReleaseHookOnDrop(Some({
+        let hooks = hooks.clone();
+        move || hooks.release_executable_variant_after_copy()
+    }));
+
+    tokio::select! {
+        res = waiter2.as_mut() => {
+            panic!("waiter2 must pause in after-copy hook, got {res:?}");
+        }
+        () = hooks.wait_until_executable_variant_after_copy_paused() => {}
+    }
+    assert_eq!(hooks.executable_lock_acquired_count(), 2);
+
+    // Newcomer 3 (e.g. caller 1 retrying after `populate_fast_store`) arrives
+    // while waiter 2's copy is in progress. It must queue on waiter 2's lock
+    // rather than creating a second lock and colliding with `<variant>.tmp`.
+    let mut newcomer3 = Box::pin(store.get_executable_hardlink_source(&digest));
+    let newcomer3_early = poll_until_lock_entered(newcomer3.as_mut(), &hooks, 3).await;
+    if hooks.executable_lock_acquired_count() > 2 {
+        let res3 = match newcomer3_early {
+            Some(res) => res,
+            None => newcomer3.await,
+        };
+        if let Some(release) = release_after_copy.0.take() {
+            release();
+        }
+        drop(waiter2.await);
+        res3?;
+        unreachable!("newcomer must not acquire a second live lock while waiter2 is mid-copy");
+    }
+
+    assert_eq!(newcomer3_early, None);
+    if let Some(release) = release_after_copy.0.take() {
+        release();
+    }
+
+    let path2 = waiter2.await?;
+    let path3 = newcomer3.await?;
+    assert_eq!(path2, path3);
+    assert_eq!(
+        hooks.executable_variant_copy_count(),
+        1,
+        "newcomer must reuse waiter2's finished variant without running a second copy"
+    );
+    assert_eq!(store.executable_lock_count_for_test(), 0);
+    Ok(())
+}
+
+/// If a copy fails partway after creating `<variant>.tmp` (0o444) while other
+/// callers wait on the same digest, the failed attempt must remove its `.tmp`
+/// before releasing the lock so queued waiters and later callers can create the
+/// variant cleanly instead of failing with `PermissionDenied` (`EACCES`).
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn failed_partway_executable_variant_copy_cleans_tmp_and_unblocks_waiters()
+-> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let content_path = make_temp_path("content_path_partway_fail_exec");
+    let temp_path = make_temp_path("temp_path_partway_fail_exec");
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let hooks = FilesystemStoreTestHooks::default();
+    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path,
+            ..Default::default()
+        },
+        DEFAULT_EAGER_SCAN_MAX_ENTRIES,
+        hooks.clone(),
+    )
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+
+    hooks.fail_next_executable_variant_copies(1);
+    hooks.hold_executable_variant_after_copy();
+    let mut release_after_copy = ReleaseHookOnDrop(Some({
+        let hooks = hooks.clone();
+        move || hooks.release_executable_variant_after_copy()
+    }));
+
+    let mut caller1 = Box::pin(store.get_executable_hardlink_source(&digest));
+    tokio::select! {
+        res = caller1.as_mut() => {
+            panic!("caller1 must pause in after-copy hook, got {res:?}");
+        }
+        () = hooks.wait_until_executable_variant_after_copy_paused() => {}
+    }
+
+    // Queue two waiters while `<variant>.tmp` (0o444) is on disk.
+    let mut waiter2 = Box::pin(store.get_executable_hardlink_source(&digest));
+    let mut waiter3 = Box::pin(store.get_executable_hardlink_source(&digest));
+    assert_eq!(
+        poll_until_lock_entered(waiter2.as_mut(), &hooks, 2).await,
+        None
+    );
+    assert_eq!(
+        poll_until_lock_entered(waiter3.as_mut(), &hooks, 3).await,
+        None
+    );
+
+    if let Some(release) = release_after_copy.0.take() {
+        release();
+    }
+
+    let err1 = caller1
+        .await
+        .expect_err("first copy was configured to fail partway");
+    assert_eq!(err1.code, Code::Internal, "{err1:?}");
+
+    // Both queued waiters and a fresh newcomer must succeed after the failed
+    // partway copy, with waiter2 performing one clean copy and waiter3/newcomer
+    // reusing the published 0o555 variant.
+    let path2 = waiter2.await?;
+    let path3 = waiter3.await?;
+    let path4 = store.get_executable_hardlink_source(&digest).await?;
+    assert_eq!(path2, path3);
+    assert_eq!(path2, path4);
+    assert_eq!(
+        hooks.executable_variant_copy_count(),
+        2,
+        "expected exactly one failed copy and one successful recovery copy"
+    );
+
+    let mut tmp_variant = path2.clone();
+    tmp_variant.push(".tmp");
+    assert!(
+        !Path::new(&tmp_variant).exists(),
+        "no `.tmp` file may remain on disk after recovery"
+    );
+    let meta = fs::metadata(&path2).await?;
+    assert_eq!(meta.mode() & 0o777, 0o555);
+    assert_eq!(
+        read_file_contents(path2.as_os_str()).await?,
+        VALUE1.as_bytes()
+    );
+    assert_eq!(store.executable_lock_count_for_test(), 0);
     Ok(())
 }
 
