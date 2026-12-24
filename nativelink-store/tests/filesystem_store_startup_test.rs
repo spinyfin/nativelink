@@ -716,16 +716,11 @@ async fn complete_cold_scan_writes_index_before_shutdown() -> Result<(), Error> 
     let store = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
     store.wait_for_background_scan().await;
     let index_file = format!("{}/content.index", spec.temp_path);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if Path::new(&index_file).exists() {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("cold-scan index write did not finish after startup_done");
+    store.wait_for_post_scan_index_persist().await;
+    assert!(
+        Path::new(&index_file).exists(),
+        "post-scan persist must write {index_file}"
+    );
     Ok(())
 }
 
@@ -929,25 +924,30 @@ async fn shutdown_reuses_live_index_from_cold_scan() -> Result<(), Error> {
 
     let store = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
     store.wait_for_background_scan().await;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if Path::new(&index_file).exists() {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
+    timeout(
+        Duration::from_secs(5),
+        store.wait_for_post_scan_index_persist(),
+    )
     .await
-    .expect("cold-scan index write did not finish");
-    // Give persist_index_after_cold_scan a moment to flip `live_index_valid`
-    // after rename.
-    sleep(Duration::from_millis(20)).await;
+    .expect("cold-scan index persist did not finish");
+    assert!(
+        Path::new(&index_file).exists(),
+        "post-scan persist must write {index_file}"
+    );
     #[cfg(unix)]
     let ino_before = std::fs::metadata(&index_file)
         .expect("index metadata before shutdown")
         .ino();
+    let live_index_valid_before = store.live_index_is_valid();
+    let mutation_epoch_before = store.mutation_epoch();
+    assert!(
+        live_index_valid_before,
+        "NATIVELINK_INDEX_REUSE_RACE live_index_valid={live_index_valid_before} mutation_epoch={mutation_epoch_before}; post-scan persist must mark the live index valid before shutdown"
+    );
 
     store.persist_index_on_shutdown().await;
+    let live_index_valid_after = store.live_index_is_valid();
+    let mutation_epoch_after = store.mutation_epoch();
     #[cfg(unix)]
     {
         let ino_after = std::fs::metadata(&index_file)
@@ -955,9 +955,13 @@ async fn shutdown_reuses_live_index_from_cold_scan() -> Result<(), Error> {
             .ino();
         assert_eq!(
             ino_before, ino_after,
-            "shutdown should reuse an unmutated live index written after cold scan"
+            "NATIVELINK_INDEX_REUSE_RACE live_index_valid={live_index_valid_before}->{live_index_valid_after} mutation_epoch={mutation_epoch_before}->{mutation_epoch_after} ino_before={ino_before} ino_after={ino_after}; shutdown should reuse an unmutated live index written after cold scan"
         );
     }
+    assert!(
+        live_index_valid_after,
+        "NATIVELINK_INDEX_REUSE_RACE live_index_valid={live_index_valid_before}->{live_index_valid_after} mutation_epoch={mutation_epoch_before}->{mutation_epoch_after}; reuse must leave the live index valid"
+    );
     drop(store);
 
     let reopened = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
@@ -968,6 +972,80 @@ async fn shutdown_reuses_live_index_from_cold_scan() -> Result<(), Error> {
             Bytes::from_static(b"keep")
         );
     }
+    Ok(())
+}
+
+/// Force shutdown after the cold-scan index file exists and before
+/// `live_index_valid` is published. Expect the inode to change.
+#[nativelink_test]
+async fn shutdown_before_live_index_valid_rewrites() -> Result<(), Error> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("c7-force-rewrite-content"),
+        temp_path: make_temp_path("c7-force-rewrite-temp"),
+        ..Default::default()
+    };
+    let keys: Vec<DigestInfo> = (0u8..4).map(|i| digest_for(70 + i, 4)).collect();
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        for &digest in &keys {
+            store
+                .update_oneshot(digest, Bytes::from_static(b"keep"))
+                .await?;
+        }
+    }
+
+    let index_file = format!("{}/content.index", spec.temp_path);
+    let hooks = FilesystemStoreTestHooks::default();
+    hooks.hold_persist_before_live();
+    hooks.hold_persist_after_freeze();
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
+    store.wait_for_background_scan().await;
+    hooks.wait_until_persist_before_live_paused().await;
+    assert!(
+        Path::new(&index_file).exists(),
+        "index file must exist before live_index_valid"
+    );
+    // Keep the old index open until the inodes are compared. The stale-index
+    // unlink can run before the shutdown rewrite, and a freed inode number may
+    // be reused for the new file.
+    #[cfg(unix)]
+    let old_index = std::fs::File::open(&index_file).expect("open index before shutdown");
+    #[cfg(unix)]
+    let ino_before = old_index
+        .metadata()
+        .expect("index metadata before shutdown")
+        .ino();
+
+    let shutting_down = store.clone();
+    let shutdown_task =
+        tokio::spawn(async move { shutting_down.persist_index_on_shutdown().await });
+    hooks.wait_until_persist_after_freeze_paused().await;
+    hooks.release_persist_before_live();
+    hooks.release_persist_after_freeze();
+    timeout(Duration::from_secs(10), shutdown_task)
+        .await
+        .expect("shutdown deadlocked while forcing pre-valid persist")
+        .expect("shutdown task panicked");
+
+    #[cfg(unix)]
+    {
+        let ino_after = std::fs::metadata(&index_file)
+            .expect("index metadata after shutdown")
+            .ino();
+        assert_ne!(
+            ino_before,
+            ino_after,
+            "NATIVELINK_INDEX_REUSE_RACE live_index_valid={} mutation_epoch={} ino_before={ino_before} ino_after={ino_after}; shutdown before live_index_valid must rewrite",
+            store.live_index_is_valid(),
+            store.mutation_epoch()
+        );
+        drop(old_index);
+    }
+    drop(store);
     Ok(())
 }
 

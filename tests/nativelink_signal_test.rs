@@ -24,8 +24,9 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -157,7 +158,7 @@ fn send_sigterm(child: &Child) {
     assert!(status.success(), "kill -TERM failed: {status:?}");
 }
 
-fn wait_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
+fn wait_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
@@ -166,10 +167,21 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
         if start.elapsed() >= timeout {
             drop(child.kill());
             drop(child.wait());
-            panic!("nativelink did not exit within {timeout:?}");
+            panic!(
+                "NATIVELINK_SIGNAL_RACE wait_status=timeout signal=None code=None; nativelink did not exit within {timeout:?}"
+            );
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn signal_race_line(status: ExitStatus) -> String {
+    format!(
+        "NATIVELINK_SIGNAL_RACE wait_status={} signal={:?} code={:?}",
+        status.into_raw(),
+        status.signal(),
+        status.code(),
+    )
 }
 
 fn wait_tcp(addr: &str, timeout: Duration) {
@@ -206,7 +218,8 @@ fn sigterm_during_slow_startup_exits_143() {
     assert_eq!(
         status.code(),
         Some(143),
-        "SIGTERM during startup must exit 143; logs:\n{logs}"
+        "{}; SIGTERM during startup must exit 143; logs:\n{logs}",
+        signal_race_line(status)
     );
     assert!(
         !logs.contains("Ready, listening"),
@@ -223,9 +236,13 @@ fn sigterm_after_filesystem_registration_during_startup_exits_143() {
     // The marker is emitted after stores and their shutdown hooks register.
     wait_ready(&hub, Duration::from_secs(10));
     send_sigterm(&hub.child);
+    let status = wait_exit(&mut hub.child, Duration::from_secs(2));
     assert_eq!(
-        wait_exit(&mut hub.child, Duration::from_secs(2)).code(),
-        Some(143)
+        status.code(),
+        Some(143),
+        "{}; SIGTERM after filesystem registration must exit 143; logs:\n{}",
+        signal_race_line(status),
+        snapshot_logs(&hub)
     );
     assert!(!snapshot_logs(&hub).contains("Ready, listening"));
     assert!(
@@ -248,7 +265,8 @@ fn sigterm_around_ready_exits_143() {
     assert_eq!(
         status.code(),
         Some(143),
-        "SIGTERM around ready must exit 143; logs:\n{logs}"
+        "{}; SIGTERM around ready must exit 143; logs:\n{logs}",
+        signal_race_line(status)
     );
 }
 
@@ -276,7 +294,8 @@ fn sigterm_on_running_server_takes_graceful_path() {
     assert_eq!(
         status.code(),
         Some(143),
-        "SIGTERM on a running server must exit 143; logs:\n{logs}"
+        "{}; SIGTERM on a running server must exit 143; logs:\n{logs}",
+        signal_race_line(status)
     );
     assert!(
         logs.contains("Successfully shut down nativelink"),
