@@ -653,7 +653,7 @@ impl SchedulerIndexProvider for SearchStateToAwaitedAction {
     const KEY_PREFIX: &'static str = OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX;
     const INDEX_NAME: &'static str = "state";
     const MAYBE_SORT_KEY: Option<&'static str> = Some("sort_key");
-    // The matcher walks the queue highest priority first, oldest first,
+    // The queue index is read highest priority first, oldest first,
     // which is descending over the packed sort key (see
     // `AwaitedActionSortKey`). The memory backend does the same with
     // `.rev()` over its `BTreeSet`.
@@ -977,10 +977,7 @@ where
         client_operation_id: &ClientOperationId,
         unique_qualifier: &ActionUniqueQualifier,
         no_event_action_timeout: Duration,
-        // TODO(palfrey) To simplify the scheduler 2024 refactor, we
-        // removed the ability to upgrade priorities of actions.
-        // we should add priority upgrades back in.
-        _priority: i32,
+        priority: i32,
     ) -> Result<Option<AwaitedAction>, Error> {
         // Retry once on miss: closes the RediSearch index-visibility
         // window where two concurrent `add_action` calls can both see
@@ -1031,17 +1028,23 @@ where
                         (self.now_fn)().now(),
                     )
                     .await;
-                let awaited_action = if awaited_action.state().stage.is_finished() || abandoned {
+                let finished = awaited_action.state().stage.is_finished();
+                let awaited_action = if finished || abandoned {
                     tracing::debug!(
                         "Recreating action {:?} for operation {client_operation_id}",
                         awaited_action.action_info().digest()
                     );
                     // The version is reset because we have a new operation ID.
-                    AwaitedAction::new(
-                        (self.operation_id_creator)(),
-                        awaited_action.action_info().clone(),
-                        (self.now_fn)().now(),
-                    )
+                    let now = (self.now_fn)().now();
+                    let mut action_info = awaited_action.action_info().clone();
+                    if finished {
+                        // Nobody waits for the finished run any more, so its
+                        // place in the queue does not carry over.
+                        let info = Arc::make_mut(&mut action_info);
+                        info.priority = priority;
+                        info.insert_timestamp = now;
+                    }
+                    AwaitedAction::new((self.operation_id_creator)(), action_info, now)
                 } else {
                     tracing::debug!(
                         "Subscribing to existing action {:?} for operation {client_operation_id}",
@@ -1194,6 +1197,9 @@ where
                             "Subscribing to existing action {:?} for operation {client_operation_id}",
                             action_info.digest()
                         );
+                        // The versioned write below also moves the stored
+                        // sort key.
+                        existing.raise_queued_priority(action_info.priority);
                         existing
                     }
                 },

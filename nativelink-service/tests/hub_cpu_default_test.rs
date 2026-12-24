@@ -20,6 +20,7 @@ use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     KillOperationRequest, StartExecute, UpdateForWorker, update_for_worker,
 };
+use nativelink_scheduler::admin::queued_demand;
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::property_modifier_scheduler::PropertyModifierScheduler;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -86,6 +87,7 @@ fn load_hub_modifier_spec() -> Result<PropertyModifierSpec, Error> {
 fn make_hub_fixture(
     client_action_timeout_override: Option<u64>,
     disable_reservation_hold: bool,
+    max_priority_bypass_s: u64,
 ) -> Result<HubFixture, Error> {
     MockClock::set_time(Duration::from_secs(BASE_TIME_S));
     let mut modifier_spec = load_hub_modifier_spec()?;
@@ -115,6 +117,7 @@ fn make_hub_fixture(
         "Expected max_held_workers ({}) >= 2 so both pools can hold a worker simultaneously",
         hold.max_held_workers,
     );
+    simple_spec.max_priority_bypass_s = max_priority_bypass_s;
     if disable_reservation_hold {
         simple_spec.reservation_hold = None;
     }
@@ -211,6 +214,7 @@ async fn submit_action(
     fixture: &HubFixture,
     digest_id: u32,
     properties: &[(&str, &str)],
+    priority: i32,
 ) -> Result<Box<dyn ActionStateResult>, Error> {
     let mut hash = [0u8; 32];
     hash[..4].copy_from_slice(&digest_id.to_le_bytes());
@@ -225,7 +229,7 @@ async fn submit_action(
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
         platform_properties,
-        priority: 0,
+        priority,
         load_timestamp: UNIX_EPOCH,
         insert_timestamp: now,
         unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
@@ -265,6 +269,32 @@ fn start_property<'a>(start: &'a StartExecute, name: &str) -> Option<&'a str> {
         .iter()
         .find(|prop| prop.name == name)
         .map(|prop| prop.value.as_str())
+}
+
+/// The `digest_id` [`submit_action`] built the started action from.
+fn start_digest_id(start: &StartExecute) -> u32 {
+    let hash = &start
+        .execute_request
+        .as_ref()
+        .and_then(|request| request.action_digest.as_ref())
+        .expect("Expected StartAction to name its action digest")
+        .hash;
+    u32::from_str_radix(&hash[..8], 16)
+        .expect("Expected a hex digest")
+        .swap_bytes()
+}
+
+/// Priority and queue time of each queued action, as the admin API lists them.
+async fn queued_order(fixture: &HubFixture) -> Result<Vec<(i32, u64)>, Error> {
+    Ok(queued_demand(&fixture.scheduler)
+        .await?
+        .into_iter()
+        .map(|action| (action.priority, action.queued_since_ms))
+        .collect())
+}
+
+fn mock_now_ms() -> u64 {
+    u64::try_from(MockClock::time().as_millis()).expect("Expected mock time to fit in u64")
 }
 
 async fn available_cpus(fixture: &HubFixture, worker_id: &WorkerId) -> u64 {
@@ -337,12 +367,12 @@ async fn default_cpu_count_and_four_cpu_displacement_on_both_pools() -> Result<(
         heavy_props,
     } in cases
     {
-        let fixture = make_hub_fixture(None, false)?;
+        let fixture = make_hub_fixture(None, false, 0)?;
         let (worker_id, mut rx) = add_test_worker(&fixture, host, pool, 6).await?;
         assert_eq!(available_cpus(&fixture, &worker_id).await, 6);
 
         // An action with no cpu_count takes 1 CPU.
-        let _one = submit_action(&fixture, 1, ordinary_props).await?;
+        let _one = submit_action(&fixture, 1, ordinary_props, 0).await?;
         let start_one = recv_start_action(&mut rx);
         assert_eq!(start_property(&start_one, "cpu_count"), Some("1"));
         assert_eq!(start_property(&start_one, "OSFamily"), Some(pool));
@@ -354,19 +384,19 @@ async fn default_cpu_count_and_four_cpu_displacement_on_both_pools() -> Result<(
         // A 4-CPU action takes 4 CPUs and displaces 3 ordinary actions on this
         // 6-slot worker: only 2 ordinary actions fit beside it, and a 3rd queues
         // even though max_inflight_tasks (6) still has 3 unused task slots.
-        let _heavy = submit_action(&fixture, 10, heavy_props).await?;
+        let _heavy = submit_action(&fixture, 10, heavy_props, 0).await?;
         let start_heavy = recv_start_action(&mut rx);
         assert_eq!(start_property(&start_heavy, "cpu_count"), Some("4"));
         assert_eq!(available_cpus(&fixture, &worker_id).await, 2);
 
-        let _ord_a = submit_action(&fixture, 11, ordinary_props).await?;
+        let _ord_a = submit_action(&fixture, 11, ordinary_props, 0).await?;
         let start_ord_a = recv_start_action(&mut rx);
-        let _ord_b = submit_action(&fixture, 12, ordinary_props).await?;
+        let _ord_b = submit_action(&fixture, 12, ordinary_props, 0).await?;
         let start_ord_b = recv_start_action(&mut rx);
         assert_eq!(available_cpus(&fixture, &worker_id).await, 0);
         assert_eq!(running_count(&fixture, &worker_id).await, 3);
 
-        let displaced = submit_action(&fixture, 13, ordinary_props).await?;
+        let displaced = submit_action(&fixture, 13, ordinary_props, 0).await?;
         assert_no_worker_msg(&mut rx);
         assert_eq!(stage_of(displaced.as_ref()).await?, ActionStage::Queued);
 
@@ -390,12 +420,12 @@ async fn default_cpu_count_and_four_cpu_displacement_on_both_pools() -> Result<(
         let mut ops = Vec::new();
         let mut listeners = Vec::new();
         for idx in 20u32..26 {
-            listeners.push(submit_action(&fixture, idx, ordinary_props).await?);
+            listeners.push(submit_action(&fixture, idx, ordinary_props, 0).await?);
             ops.push(recv_start_action(&mut rx).operation_id);
         }
         assert_eq!(available_cpus(&fixture, &worker_id).await, 0);
         assert_eq!(running_count(&fixture, &worker_id).await, 6);
-        let seventh = submit_action(&fixture, 26, ordinary_props).await?;
+        let seventh = submit_action(&fixture, 26, ordinary_props, 0).await?;
         assert_no_worker_msg(&mut rx);
         assert_eq!(stage_of(seventh.as_ref()).await?, ActionStage::Queued);
         for op in ops {
@@ -411,7 +441,7 @@ async fn default_cpu_count_and_four_cpu_displacement_on_both_pools() -> Result<(
 
 #[nativelink_test]
 async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Result<(), Error> {
-    let fixture = make_hub_fixture(None, false)?;
+    let fixture = make_hub_fixture(None, false, 0)?;
     let (worker_a, mut rx_a) = add_test_worker(&fixture, "worker-a", "linux", 4).await?;
     let (worker_b, mut rx_b) = add_test_worker(&fixture, "worker-b", "linux", 4).await?;
 
@@ -422,21 +452,21 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
     ];
 
     // 1. Success returns capacity.
-    let _ok_listener = submit_action(&fixture, 1, &pin_a).await?;
+    let _ok_listener = submit_action(&fixture, 1, &pin_a, 0).await?;
     let ok_start = recv_start_action(&mut rx_a);
     assert_eq!(available_cpus(&fixture, &worker_a).await, 0);
     complete_with_exit_code(&fixture, &worker_a, &ok_start.operation_id, 0).await?;
     assert_eq!(available_cpus(&fixture, &worker_a).await, 4);
 
     // 2. Non-zero exit failure returns capacity.
-    let _fail_listener = submit_action(&fixture, 2, &pin_a).await?;
+    let _fail_listener = submit_action(&fixture, 2, &pin_a, 0).await?;
     let fail_start = recv_start_action(&mut rx_a);
     assert_eq!(available_cpus(&fixture, &worker_a).await, 0);
     complete_with_exit_code(&fixture, &worker_a, &fail_start.operation_id, 1).await?;
     assert_eq!(available_cpus(&fixture, &worker_a).await, 4);
 
     // 3. Worker internal error returns capacity (and retries).
-    let _err_listener = submit_action(&fixture, 3, &pin_a).await?;
+    let _err_listener = submit_action(&fixture, 3, &pin_a, 0).await?;
     let err_start = recv_start_action(&mut rx_a);
     assert_eq!(available_cpus(&fixture, &worker_a).await, 0);
     fixture
@@ -461,7 +491,7 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
     // 4. Worker command timeout (DeadlineExceeded) returns capacity on the first
     // worker and retries on the second worker.
     let unpinned_four = [("OSFamily", "linux"), ("cpu_count", "4")];
-    let _timeout_listener = submit_action(&fixture, 4, &unpinned_four).await?;
+    let _timeout_listener = submit_action(&fixture, 4, &unpinned_four, 0).await?;
     let (first_worker, first_op, other_worker, other_rx) = match rx_a.try_recv() {
         Ok(UpdateForWorker {
             update: Some(update_for_worker::Update::StartAction(start)),
@@ -502,7 +532,7 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
     assert_eq!(available_cpus(&fixture, &other_worker).await, 4);
 
     // 5. Scheduler-side timeout + kill returns capacity once the worker acknowledges.
-    let kill_listener = submit_action(&fixture, 5, &pin_a).await?;
+    let kill_listener = submit_action(&fixture, 5, &pin_a, 0).await?;
     let kill_start = recv_start_action(&mut rx_a);
     assert_eq!(available_cpus(&fixture, &worker_a).await, 0);
     // Advance past client_action_timeout_s and trigger the filter sweep.
@@ -556,7 +586,7 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
         .worker_keep_alive_received(&worker_b, now_s, None)
         .await?;
 
-    let _disconnect_listener = submit_action(&fixture, 6, &unpinned_four).await?;
+    let _disconnect_listener = submit_action(&fixture, 6, &unpinned_four, 0).await?;
     let (lost_worker, survivor, survivor_rx) = match rx_a.try_recv() {
         Ok(UpdateForWorker {
             update: Some(update_for_worker::Update::StartAction(_)),
@@ -580,7 +610,7 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
 
     // 7. Worker loss (silence timeout past worker_timeout_s) evicts the
     // silent worker and moves its 4-CPU action to the live worker.
-    let _silence_listener = submit_action(&fixture, 7, &unpinned_four).await?;
+    let _silence_listener = submit_action(&fixture, 7, &unpinned_four, 0).await?;
     let (timed_out_worker, live_worker, live_rx) = match rx_rejoined.try_recv() {
         Ok(UpdateForWorker {
             update: Some(update_for_worker::Update::StartAction(_)),
@@ -618,16 +648,16 @@ async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Res
 async fn oversized_cpu_count_fails_as_unsatisfiable() -> Result<(), Error> {
     // Keep client_action_timeout_s above unsatisfiable_action_timeout_s
     // because this test advances MockClock without a client keepalive loop.
-    let fixture = make_hub_fixture(Some(100_000), false)?;
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
     let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "zoologist", "linux", 3).await?;
     let (_mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 12).await?;
 
     // Linux action asks for 4 CPUs, exceeding the 3-CPU Linux worker even though
     // a 12-CPU macOS worker is connected.
     let too_big_linux =
-        submit_action(&fixture, 1, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+        submit_action(&fixture, 1, &[("OSFamily", "linux"), ("cpu_count", "4")], 0).await?;
     // Untagged (macOS) action asks for 16 CPUs, exceeding the 12-CPU macOS worker.
-    let too_big_macos = submit_action(&fixture, 2, &[("cpu_count", "16")]).await?;
+    let too_big_macos = submit_action(&fixture, 2, &[("cpu_count", "16")], 0).await?;
 
     assert_no_worker_msg(&mut rx_linux);
     assert_no_worker_msg(&mut rx_mac);
@@ -665,12 +695,12 @@ async fn oversized_cpu_count_fails_as_unsatisfiable() -> Result<(), Error> {
 
 #[nativelink_test]
 async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
-    let fixture = make_hub_fixture(Some(100_000), false)?;
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
     let (mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 4).await?;
     let (linux_id, mut rx_linux) = add_test_worker(&fixture, "headcrash", "linux", 4).await?;
 
     // Untagged action defaults to OSFamily=macos and cpu_count=1.
-    let _untagged = submit_action(&fixture, 1, &[]).await?;
+    let _untagged = submit_action(&fixture, 1, &[], 0).await?;
     let s_untagged = recv_start_action(&mut rx_mac);
     assert_no_worker_msg(&mut rx_linux);
     assert_eq!(start_property(&s_untagged, "OSFamily"), Some("macos"));
@@ -678,7 +708,7 @@ async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
     complete_with_exit_code(&fixture, &mac_id, &s_untagged.operation_id, 0).await?;
 
     // Explicit OSFamily=macos routes to macOS with default cpu_count=1.
-    let _explicit_mac = submit_action(&fixture, 2, &[("OSFamily", "macos")]).await?;
+    let _explicit_mac = submit_action(&fixture, 2, &[("OSFamily", "macos")], 0).await?;
     let s_mac = recv_start_action(&mut rx_mac);
     assert_no_worker_msg(&mut rx_linux);
     assert_eq!(start_property(&s_mac, "OSFamily"), Some("macos"));
@@ -686,7 +716,7 @@ async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
     complete_with_exit_code(&fixture, &mac_id, &s_mac.operation_id, 0).await?;
 
     // Explicit OSFamily=linux routes to Linux with default cpu_count=1.
-    let _linux = submit_action(&fixture, 3, &[("OSFamily", "linux")]).await?;
+    let _linux = submit_action(&fixture, 3, &[("OSFamily", "linux")], 0).await?;
     let s_linux = recv_start_action(&mut rx_linux);
     assert_no_worker_msg(&mut rx_mac);
     assert_eq!(start_property(&s_linux, "OSFamily"), Some("linux"));
@@ -695,7 +725,7 @@ async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
 
     // Explicit OSFamily=linux + cpu_count=4 keeps both values.
     let _linux_four =
-        submit_action(&fixture, 4, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+        submit_action(&fixture, 4, &[("OSFamily", "linux"), ("cpu_count", "4")], 0).await?;
     let s_linux_four = recv_start_action(&mut rx_linux);
     assert_no_worker_msg(&mut rx_mac);
     assert_eq!(start_property(&s_linux_four, "OSFamily"), Some("linux"));
@@ -705,8 +735,8 @@ async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
     // With no macOS worker connected, an untagged action stays queued while the
     // Linux worker sits idle, and an unknown OSFamily fails as unsatisfiable.
     fixture.workers.worker_disconnected(&mac_id).await?;
-    let stranded_mac = submit_action(&fixture, 5, &[]).await?;
-    let unknown_os = submit_action(&fixture, 6, &[("OSFamily", "windows")]).await?;
+    let stranded_mac = submit_action(&fixture, 5, &[], 0).await?;
+    let unknown_os = submit_action(&fixture, 6, &[("OSFamily", "windows")], 0).await?;
     assert_no_worker_msg(&mut rx_linux);
     assert_eq!(stage_of(stranded_mac.as_ref()).await?, ActionStage::Queued);
     assert_eq!(stage_of(unknown_os.as_ref()).await?, ActionStage::Queued);
@@ -730,20 +760,25 @@ async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
 #[nativelink_test]
 async fn four_cpu_action_starves_without_reservation_hold_under_continuous_one_cpu_stream()
 -> Result<(), Error> {
-    let fixture = make_hub_fixture(Some(100_000), true)?;
+    let fixture = make_hub_fixture(Some(100_000), true, 0)?;
     let (worker_id, mut rx) = add_test_worker(&fixture, "ethicsgradient", "linux", 4).await?;
 
     let mut running = Vec::new();
     let mut keepalive = Vec::new();
     for idx in 1u32..=4 {
-        keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
+        keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")], 0).await?);
         running.push(recv_start_action(&mut rx).operation_id);
     }
     assert_eq!(available_cpus(&fixture, &worker_id).await, 0);
 
     // Enqueue a 4-CPU action first (oldest waiting action).
-    let waiting_four_cpu =
-        submit_action(&fixture, 100, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+    let waiting_four_cpu = submit_action(
+        &fixture,
+        100,
+        &[("OSFamily", "linux"), ("cpu_count", "4")],
+        0,
+    )
+    .await?;
     assert_no_worker_msg(&mut rx);
     assert_eq!(
         stage_of(waiting_four_cpu.as_ref()).await?,
@@ -755,7 +790,7 @@ async fn four_cpu_action_starves_without_reservation_hold_under_continuous_one_c
     // 4-CPU action remains queued indefinitely.
     for round in 0u32..8 {
         MockClock::advance(Duration::from_secs(10));
-        keepalive.push(submit_action(&fixture, 200 + round, &[("OSFamily", "linux")]).await?);
+        keepalive.push(submit_action(&fixture, 200 + round, &[("OSFamily", "linux")], 0).await?);
         let finished = running.remove(0);
         complete_with_exit_code(&fixture, &worker_id, &finished, 0).await?;
         let backfill = recv_start_action(&mut rx);
@@ -782,7 +817,7 @@ async fn four_cpu_action_starves_without_reservation_hold_under_continuous_one_c
 #[nativelink_test]
 async fn four_cpu_action_gets_hold_and_dispatches_under_continuous_one_cpu_stream()
 -> Result<(), Error> {
-    let fixture = make_hub_fixture(Some(100_000), false)?;
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
     let (linux_id, mut rx_linux) = add_test_worker(&fixture, "ethicsgradient", "linux", 4).await?;
     let (mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 4).await?;
 
@@ -791,12 +826,12 @@ async fn four_cpu_action_gets_hold_and_dispatches_under_continuous_one_cpu_strea
     let mut mac_running = Vec::new();
     let mut keepalive = Vec::new();
     for idx in 1u32..=4 {
-        keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
+        keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")], 0).await?);
         linux_running.push(recv_start_action(&mut rx_linux).operation_id);
-        keepalive.push(submit_action(&fixture, 10 + idx, &[]).await?);
+        keepalive.push(submit_action(&fixture, 10 + idx, &[], 0).await?);
         mac_running.push(recv_start_action(&mut rx_mac).operation_id);
     }
-    let extra_one_cpu = submit_action(&fixture, 20, &[("OSFamily", "linux")]).await?;
+    let extra_one_cpu = submit_action(&fixture, 20, &[("OSFamily", "linux")], 0).await?;
     assert_no_worker_msg(&mut rx_linux);
     MockClock::advance(Duration::from_secs(fixture.hold_after_s + 1));
     fixture.inner.do_try_match_for_test().await?;
@@ -809,9 +844,14 @@ async fn four_cpu_action_gets_hold_and_dispatches_under_continuous_one_cpu_strea
     drop(extra_one_cpu);
 
     // Queue a 4-CPU action on both pools while both workers are full.
-    let waiting_linux_four =
-        submit_action(&fixture, 100, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
-    let waiting_mac_four = submit_action(&fixture, 101, &[("cpu_count", "4")]).await?;
+    let waiting_linux_four = submit_action(
+        &fixture,
+        100,
+        &[("OSFamily", "linux"), ("cpu_count", "4")],
+        0,
+    )
+    .await?;
+    let waiting_mac_four = submit_action(&fixture, 101, &[("cpu_count", "4")], 0).await?;
     assert_no_worker_msg(&mut rx_linux);
     assert_no_worker_msg(&mut rx_mac);
 
@@ -831,7 +871,7 @@ async fn four_cpu_action_gets_hold_and_dispatches_under_continuous_one_cpu_strea
     // Continuous 1-CPU arrivals do not backfill the held workers as their
     // running 1-CPU actions finish.
     for round in 0u32..3 {
-        keepalive.push(submit_action(&fixture, 200 + round, &[("OSFamily", "linux")]).await?);
+        keepalive.push(submit_action(&fixture, 200 + round, &[("OSFamily", "linux")], 0).await?);
         let op = linux_running.remove(0);
         complete_with_exit_code(&fixture, &linux_id, &op, 0).await?;
         assert_no_worker_msg(&mut rx_linux);
@@ -873,16 +913,21 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
 -> Result<(), Error> {
     // 1. Expired hold returns the worker to normal 1-CPU scheduling.
     {
-        let fixture = make_hub_fixture(Some(100_000), false)?;
+        let fixture = make_hub_fixture(Some(100_000), false, 0)?;
         let (worker_id, mut rx) = add_test_worker(&fixture, "headcrash", "linux", 4).await?;
         let mut running = Vec::new();
         let mut keepalive = Vec::new();
         for idx in 1u32..=4 {
-            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
+            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")], 0).await?);
             running.push(recv_start_action(&mut rx).operation_id);
         }
-        let _four_cpu =
-            submit_action(&fixture, 10, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+        let _four_cpu = submit_action(
+            &fixture,
+            10,
+            &[("OSFamily", "linux"), ("cpu_count", "4")],
+            0,
+        )
+        .await?;
         MockClock::advance(Duration::from_secs(fixture.hold_after_s));
         fixture.inner.do_try_match_for_test().await?;
         assert_eq!(
@@ -894,7 +939,7 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
         fixture.inner.do_try_match_for_test().await?;
         assert!(fixture.inner.held_workers_for_test().await.is_empty());
 
-        let _one_cpu = submit_action(&fixture, 11, &[("OSFamily", "linux")]).await?;
+        let _one_cpu = submit_action(&fixture, 11, &[("OSFamily", "linux")], 0).await?;
         let finished = running.remove(0);
         complete_with_exit_code(&fixture, &worker_id, &finished, 0).await?;
         let resumed = recv_start_action(&mut rx);
@@ -904,16 +949,21 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
 
     // 2. Cancelled (client-timed-out) queued 4-CPU action releases the held worker.
     {
-        let fixture = make_hub_fixture(None, false)?;
+        let fixture = make_hub_fixture(None, false, 0)?;
         let (worker_id, mut rx) = add_test_worker(&fixture, "empiricist", "linux", 4).await?;
         let mut running = Vec::new();
         let mut keepalive = Vec::new();
         for idx in 1u32..=4 {
-            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
+            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")], 0).await?);
             running.push(recv_start_action(&mut rx).operation_id);
         }
-        let cancelled =
-            submit_action(&fixture, 20, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+        let cancelled = submit_action(
+            &fixture,
+            20,
+            &[("OSFamily", "linux"), ("cpu_count", "4")],
+            0,
+        )
+        .await?;
         MockClock::advance(Duration::from_secs(fixture.hold_after_s));
         fixture.inner.do_try_match_for_test().await?;
         assert_eq!(
@@ -953,7 +1003,7 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
                 )
                 .await?;
         }
-        let _one_cpu = submit_action(&fixture, 21, &[("OSFamily", "linux")]).await?;
+        let _one_cpu = submit_action(&fixture, 21, &[("OSFamily", "linux")], 0).await?;
         let resumed = recv_start_action(&mut rx);
         assert_eq!(start_property(&resumed, "cpu_count"), Some("1"));
         drop(keepalive);
@@ -961,15 +1011,20 @@ async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss
 
     // 3. Lost worker does not leave a stale hold behind.
     {
-        let fixture = make_hub_fixture(Some(100_000), false)?;
+        let fixture = make_hub_fixture(Some(100_000), false, 0)?;
         let (worker_a, mut rx_a) = add_test_worker(&fixture, "worker-a", "linux", 4).await?;
         let mut keepalive = Vec::new();
         for idx in 1u32..=4 {
-            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
+            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")], 0).await?);
             drop(recv_start_action(&mut rx_a));
         }
-        let _four_cpu =
-            submit_action(&fixture, 30, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
+        let _four_cpu = submit_action(
+            &fixture,
+            30,
+            &[("OSFamily", "linux"), ("cpu_count", "4")],
+            0,
+        )
+        .await?;
         MockClock::advance(Duration::from_secs(fixture.hold_after_s));
         fixture.inner.do_try_match_for_test().await?;
         assert_eq!(
@@ -1013,7 +1068,7 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
         ));
     }
 
-    let fixture = make_hub_fixture(Some(100_000), false)?;
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
     assert!(!fixture.workers.spot_spillover_enabled().await);
     let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "headcrash", "linux", 1).await?;
     let (_mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 1).await?;
@@ -1021,10 +1076,10 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
     let (_bravo_id, mut rx_bravo) = add_spot_worker(&fixture, spot_bravo, 1).await?;
 
     // These two fill the static workers for the rest of the test.
-    let _untagged = submit_action(&fixture, 1, &[]).await?;
+    let _untagged = submit_action(&fixture, 1, &[], 0).await?;
     let start_mac = recv_start_action(&mut rx_mac);
     assert_eq!(start_property(&start_mac, "OSFamily"), Some("macos"));
-    let _linux = submit_action(&fixture, 2, &[("OSFamily", "linux")]).await?;
+    let _linux = submit_action(&fixture, 2, &[("OSFamily", "linux")], 0).await?;
     let start_linux = recv_start_action(&mut rx_linux);
     assert_eq!(start_property(&start_linux, "OSFamily"), Some("linux"));
 
@@ -1040,9 +1095,10 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
         &fixture,
         3,
         &[("OSFamily", "linux"), ("spot_eligible", "1")],
+        0,
     )
     .await?;
-    let ordinary = submit_action(&fixture, 4, &[("OSFamily", "linux")]).await?;
+    let ordinary = submit_action(&fixture, 4, &[("OSFamily", "linux")], 0).await?;
     let eligible_on_alpha = submit_action(
         &fixture,
         5,
@@ -1051,12 +1107,14 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
             ("spot_eligible", "1"),
             ("worker-host", spot_alpha.as_str()),
         ],
+        0,
     )
     .await?;
     let ordinary_on_bravo = submit_action(
         &fixture,
         6,
         &[("OSFamily", "linux"), ("worker-host", spot_bravo.as_str())],
+        0,
     )
     .await?;
     for listener in [&eligible, &ordinary, &eligible_on_alpha, &ordinary_on_bravo] {
@@ -1075,5 +1133,116 @@ async fn mono_config_keeps_every_action_off_spot_workers() -> Result<(), Error> 
     for listener in [&ordinary, &ordinary_on_bravo] {
         assert_eq!(stage_of(listener.as_ref()).await?, ActionStage::Queued);
     }
+    Ok(())
+}
+
+const LINUX: &[(&str, &str)] = &[("OSFamily", "linux")];
+
+#[nativelink_test]
+async fn joining_a_queued_action_raises_its_priority() -> Result<(), Error> {
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
+    let (worker_id, mut rx) = add_test_worker(&fixture, "ethicsgradient", "linux", 1).await?;
+    let _blocker = submit_action(&fixture, 1, LINUX, 0).await?;
+    let mut running = recv_start_action(&mut rx).operation_id;
+
+    MockClock::advance(Duration::from_secs(1));
+    let a_queued_ms = mock_now_ms();
+    let _a = submit_action(&fixture, 2, LINUX, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let b_queued_ms = mock_now_ms();
+    let _b = submit_action(&fixture, 3, LINUX, 10).await?;
+    assert_eq!(
+        queued_order(&fixture).await?,
+        [(10, b_queued_ms), (0, a_queued_ms)]
+    );
+
+    MockClock::advance(Duration::from_secs(1));
+    let raised = submit_action(&fixture, 2, LINUX, 20).await?;
+    // A lower priority join does not bring it back down, and neither does the
+    // high priority requester going away.
+    let _lower = submit_action(&fixture, 2, LINUX, 5).await?;
+    drop(raised);
+    assert_eq!(
+        queued_order(&fixture).await?,
+        [(20, a_queued_ms), (10, b_queued_ms)]
+    );
+
+    for expected in [2, 3] {
+        complete_with_exit_code(&fixture, &worker_id, &running, 0).await?;
+        let start = recv_start_action(&mut rx);
+        assert_eq!(start_digest_id(&start), expected);
+        running = start.operation_id;
+    }
+    complete_with_exit_code(&fixture, &worker_id, &running, 0).await?;
+    assert_no_worker_msg(&mut rx);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn joining_a_running_action_changes_nothing() -> Result<(), Error> {
+    let fixture = make_hub_fixture(Some(100_000), false, 0)?;
+    let (_worker_id, mut rx) = add_test_worker(&fixture, "ethicsgradient", "linux", 1).await?;
+    let running = submit_action(&fixture, 1, LINUX, 0).await?;
+    let _start = recv_start_action(&mut rx);
+    MockClock::advance(Duration::from_secs(1));
+    let queued_ms = mock_now_ms();
+    let _queued = submit_action(&fixture, 2, LINUX, 10).await?;
+
+    let joined = submit_action(&fixture, 1, LINUX, 20).await?;
+    assert_no_worker_msg(&mut rx);
+    assert_eq!(stage_of(running.as_ref()).await?, ActionStage::Executing);
+    assert_eq!(stage_of(joined.as_ref()).await?, ActionStage::Executing);
+    assert_eq!(joined.as_action_info().await?.0.priority, 0);
+    assert_eq!(queued_order(&fixture).await?, [(10, queued_ms)]);
+    Ok(())
+}
+
+/// Queues one priority 0 action behind a busy slot, then a priority 20 action
+/// every 10 s. Returns how long the first waited, if it was dispatched within
+/// ten minutes.
+async fn wait_behind_priority_stream(max_priority_bypass_s: u64) -> Result<Option<u64>, Error> {
+    let fixture = make_hub_fixture(Some(100_000), false, max_priority_bypass_s)?;
+    let (worker_id, mut rx) = add_test_worker(&fixture, "ethicsgradient", "linux", 1).await?;
+    let _blocker = submit_action(&fixture, 1, LINUX, 20).await?;
+    let mut running = recv_start_action(&mut rx).operation_id;
+    let low_queued_ms = mock_now_ms();
+    let _low = submit_action(&fixture, 2, LINUX, 0).await?;
+
+    let mut keepalive = Vec::new();
+    let mut waited = None;
+    for round in 0u32..60 {
+        MockClock::advance(Duration::from_secs(10));
+        let waited_s = (mock_now_ms() - low_queued_ms) / 1000;
+        let high_queued_ms = mock_now_ms();
+        keepalive.push(submit_action(&fixture, 100 + round, LINUX, 20).await?);
+
+        // The admin listing is in the order the matcher is about to use.
+        let low = (0, low_queued_ms);
+        let high = (20, high_queued_ms);
+        let overdue = max_priority_bypass_s > 0 && waited_s >= max_priority_bypass_s;
+        let expected = if overdue { [low, high] } else { [high, low] };
+        assert_eq!(queued_order(&fixture).await?, expected);
+
+        complete_with_exit_code(&fixture, &worker_id, &running, 0).await?;
+        let start = recv_start_action(&mut rx);
+        if start_digest_id(&start) == 2 {
+            waited = Some(waited_s);
+            break;
+        }
+        running = start.operation_id;
+    }
+    drop(keepalive);
+    Ok(waited)
+}
+
+#[nativelink_test]
+async fn priority_bypass_bound_dispatches_a_low_priority_action() -> Result<(), Error> {
+    assert_eq!(wait_behind_priority_stream(300).await?, Some(300));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn without_a_bypass_bound_priority_order_is_strict() -> Result<(), Error> {
+    assert_eq!(wait_behind_priority_stream(0).await?, None);
     Ok(())
 }

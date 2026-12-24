@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nativelink_config::schedulers::SimpleSpec;
 use nativelink_config::serde_utils::{
     convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
     convert_duration_with_shellexpand, convert_numeric_with_shellexpand,
@@ -860,4 +861,10 @@ fn oss_cname_defaults_to_false_and_round_trips() {
         let input = format!("{},\"cname\":{invalid}}}", &config[..config.len() - 1]);
         assert!(serde_json5::from_str::<ExperimentalOssSpec>(&input).is_err());
     }
+}
+
+#[test]
+fn omitted_max_priority_bypass_leaves_priority_order_strict() {
+    let spec: SimpleSpec = serde_json5::from_str("{}").unwrap();
+    assert_eq!(spec.max_priority_bypass_s, 0);
 }

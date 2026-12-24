@@ -380,6 +380,20 @@ pub struct SimpleSpec {
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,
 
+    /// The longest, in seconds, that newer higher-priority actions can pass a
+    /// queued action over. Queued actions otherwise run highest
+    /// `ExecutionPolicy.priority` first (a higher value runs sooner), then
+    /// oldest. Once an action has waited this long it goes ahead of every
+    /// action that has not, and actions past the bound run oldest first
+    /// whatever their priority. The wait counts from when the action was
+    /// first queued, so one queued again after losing its worker keeps its
+    /// earlier time. It does not preempt running actions: an overdue action
+    /// still waits for a worker with room. While set, each listing of the
+    /// queue is read in full before the first action is handed out.
+    /// Default: 0 (off; priority order is strict)
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub max_priority_bypass_s: u64,
+
     /// How many times an action whose command ran past its timeout on a
     /// worker is queued again for a different worker before the timeout
     /// is final. A worker whose host has gone slow runs everything it is

@@ -355,6 +355,23 @@ impl AwaitedAction {
         outcome
     }
 
+    /// Raise a queued operation to the priority of a request that joins it.
+    /// Never lowers it, and leaves the queue time and the action key alone.
+    /// The operation keeps the raised priority even if that requester later
+    /// goes away. An operation that is not queued is not changed. Returns
+    /// whether the priority was raised.
+    pub(crate) fn raise_queued_priority(&mut self, priority: i32) -> bool {
+        if !matches!(self.state.stage, ActionStage::Queued) || priority <= self.action_info.priority
+        {
+            return false;
+        }
+        let mut info = (*self.action_info).clone();
+        info.priority = priority;
+        self.sort_key = PersistedSortKey::from_action_info(&info);
+        self.action_info = Arc::new(info);
+        true
+    }
+
     /// Force a cacheable action into an uncacheable qualifier so it can be
     /// scheduled independently of an incompatible in-flight operation.
     #[must_use]

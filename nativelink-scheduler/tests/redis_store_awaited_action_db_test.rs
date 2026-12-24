@@ -19,6 +19,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use mock_instant::global::SystemTime as MockSystemTime;
+use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, SimpleSpec, SpotSpilloverSpec};
 use nativelink_config::stores::RedisSpec;
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
@@ -30,6 +31,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ConnectionResult, StartExecute, UpdateForWorker, update_for_worker,
 };
 use nativelink_redis_tester::FakeRedisBackend;
+use nativelink_scheduler::admin::queued_demand;
 use nativelink_scheduler::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber,
 };
@@ -40,7 +42,8 @@ use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 use nativelink_util::action_messages::{
-    ActionInfo, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+    ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
+    WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -998,5 +1001,188 @@ async fn ineligible_join_of_executing_spot_action_forks_uncacheable() -> Result<
             progress.report().await
         );
     }
+    Ok(())
+}
+
+/// An action queued at the current mock time.
+fn queued_now(digest_byte: u8, priority: i32) -> Arc<ActionInfo> {
+    let now = SystemTime::UNIX_EPOCH + MockClock::time();
+    Arc::new(ActionInfo {
+        command_digest: DigestInfo::zero_digest(),
+        input_root_digest: DigestInfo::zero_digest(),
+        timeout: Duration::from_secs(1),
+        platform_properties: HashMap::new(),
+        priority,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: now,
+        unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: DigestInfo::new([digest_byte; 32], 1),
+        }),
+    })
+}
+
+#[nativelink_test]
+async fn join_raises_queued_priority_and_the_bypass_bound_orders_overdue_first() -> Result<(), Error>
+{
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let fake_redis_port = fake_redis_backend.clone().run().await;
+    let spec = RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
+        experimental_pub_sub_channel: Some("priority-join".to_string()),
+        ..Default::default()
+    };
+    let store = RedisStore::new_standard(spec).await.expect("Working spec");
+    fake_redis_backend.set_subscription_manager(store.subscription_manager().await.unwrap());
+    let notifier = Arc::new(Notify::new());
+    let awaited_action_db = StoreAwaitedActionDb::new(
+        store,
+        notifier.clone(),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            client_action_timeout_s: 100_000,
+            max_priority_bypass_s: 300,
+            ..SimpleSpec::default()
+        },
+        awaited_action_db,
+        || async {},
+        notifier,
+        MockInstantWrapped::default,
+        None,
+    );
+    // Priority and queue time of each queued action, in queue order.
+    let order = async || -> Result<Vec<(i32, u64)>, Error> {
+        Ok(queued_demand(scheduler.as_ref())
+            .await?
+            .into_iter()
+            .map(|action| (action.priority, action.queued_since_ms))
+            .collect())
+    };
+
+    let _a = scheduler
+        .add_action(OperationId::from("a"), queued_now(1, 0))
+        .await?;
+    MockClock::advance(Duration::from_secs(1));
+    let _b = scheduler
+        .add_action(OperationId::from("b"), queued_now(2, 10))
+        .await?;
+    assert_eq!(order().await?, [(10, 1_001_000), (0, 1_000_000)]);
+
+    MockClock::advance(Duration::from_secs(1));
+    let _a_raised = scheduler
+        .add_action(OperationId::from("a-raised"), queued_now(1, 20))
+        .await?;
+    let _a_lower = scheduler
+        .add_action(OperationId::from("a-lower"), queued_now(1, 5))
+        .await?;
+    assert_eq!(order().await?, [(20, 1_000_000), (10, 1_001_000)]);
+
+    MockClock::advance(Duration::from_secs(1));
+    let _d = scheduler
+        .add_action(OperationId::from("d"), queued_now(4, 50))
+        .await?;
+    assert_eq!(
+        order().await?,
+        [(50, 1_003_000), (20, 1_000_000), (10, 1_001_000)]
+    );
+
+    // A, B and D are now past the bound. Among themselves they run oldest
+    // first, although D has the highest priority, and all three stay ahead of
+    // a newer action that is not yet overdue.
+    MockClock::advance(Duration::from_mins(5));
+    let _c = scheduler
+        .add_action(OperationId::from("c"), queued_now(3, 30))
+        .await?;
+    assert_eq!(
+        order().await?,
+        [
+            (20, 1_000_000),
+            (10, 1_001_000),
+            (50, 1_003_000),
+            (30, 1_303_000)
+        ]
+    );
+    Ok(())
+}
+
+/// Priority is lent only to a queued operation. A finished one that is run
+/// again takes the new request's priority and queue time.
+#[nativelink_test]
+async fn join_leaves_running_priority_and_reruns_finished_as_new() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let fake_redis_port = fake_redis_backend.clone().run().await;
+    let spec = RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
+        experimental_pub_sub_channel: Some("priority-rejoin".to_string()),
+        ..Default::default()
+    };
+    let store = RedisStore::new_standard(spec).await.expect("Working spec");
+    fake_redis_backend.set_subscription_manager(store.subscription_manager().await.unwrap());
+    let db = StoreAwaitedActionDb::new(
+        store,
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let timeout = Duration::from_mins(10);
+    let set_stage = async |stage: ActionStage, id: &OperationId| {
+        let mut action = db
+            .get_by_operation_id(id)
+            .await?
+            .err_tip(|| "Expected the operation to exist")?
+            .borrow()
+            .await?;
+        let mut state = action.state().as_ref().clone();
+        state.stage = stage;
+        action.worker_set_state(Arc::new(state), SystemTime::UNIX_EPOCH + MockClock::time());
+        db.update_awaited_action(action).await
+    };
+
+    let first = db
+        .add_action(OperationId::from("first"), queued_now(1, 10), timeout)
+        .await?;
+    let operation_id = first.borrow().await?.operation_id().clone();
+    set_stage(ActionStage::Executing, &operation_id).await?;
+
+    let joined = db
+        .add_action(OperationId::from("running"), queued_now(1, 20), timeout)
+        .await?
+        .borrow()
+        .await?;
+    assert_eq!(joined.operation_id(), &operation_id);
+    assert_eq!(joined.action_info().priority, 10);
+
+    set_stage(
+        ActionStage::Completed(ActionResult::default()),
+        &operation_id,
+    )
+    .await?;
+    MockClock::advance(Duration::from_secs(5));
+    let rerun = db
+        .add_action(OperationId::from("rerun"), queued_now(1, 0), timeout)
+        .await?
+        .borrow()
+        .await?;
+    assert_ne!(rerun.operation_id(), &operation_id);
+    assert_eq!(rerun.action_info().priority, 0);
+    assert_eq!(
+        rerun.action_info().insert_timestamp,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_005)
+    );
     Ok(())
 }

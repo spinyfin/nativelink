@@ -35,8 +35,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, error};
 
 use crate::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    SortedAwaitedAction, SortedAwaitedActionState, SpotJoinReconciliation,
+    AwaitedAction, AwaitedActionDb, AwaitedActionSortKey, AwaitedActionSubscriber,
+    CLIENT_KEEPALIVE_DURATION, SortedAwaitedAction, SortedAwaitedActionState,
+    SpotJoinReconciliation,
 };
 
 /// Number of events to process per cycle.
@@ -293,6 +294,28 @@ impl SortedAwaitedActions {
         self.insert_sort_map_for_stage(&new_awaited_action.state().stage, &sorted_awaited_action)
             .err_tip(|| "In AwaitedActionDb::update_awaited_action")?;
         Ok(())
+    }
+
+    /// Move a queued operation to the place its new sort key gives it.
+    fn requeue_with_sort_key(
+        &mut self,
+        operation_id: &OperationId,
+        old_sort_key: AwaitedActionSortKey,
+        new_sort_key: AwaitedActionSortKey,
+    ) -> Result<(), Error> {
+        let mut entry = SortedAwaitedAction {
+            sort_key: old_sort_key,
+            operation_id: operation_id.clone(),
+        };
+        if !self.queued.remove(&entry) {
+            return Err(make_err!(
+                Code::Internal,
+                "Queued operation is missing from the sorted queue - {operation_id}"
+            ));
+        }
+        entry.sort_key = new_sort_key;
+        self.insert_sort_map_for_stage(&ActionStage::Queued, &entry)
+            .err_tip(|| "In AwaitedActionDb::try_subscribe")
     }
 }
 
@@ -832,10 +855,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         &mut self,
         client_operation_id: &OperationId,
         action_info: &ActionInfo,
-        // TODO(palfrey) To simplify the scheduler 2024 refactor, we
-        // removed the ability to upgrade priorities of actions.
-        // we should add priority upgrades back in.
-        _priority: i32,
+        priority: i32,
     ) -> Result<SubscribeResult<I, NowFn>, Error> {
         let unique_key = match &action_info.unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => unique_key,
@@ -882,10 +902,25 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         // Failing update the client could lead to the client connecting
         // then not updating the keep alive in time, resulting in the
         // operation timing out due to async behavior.
+        let mut moved = None;
         tx.send_if_modified(|awaited_action| {
             awaited_action.update_client_keep_alive((self.now_fn)().now());
+            let old_sort_key = awaited_action.sort_key();
+            if awaited_action.raise_queued_priority(priority) {
+                // A writer still holding the record from before this join
+                // must not put the old priority back.
+                awaited_action.increment_version();
+                moved = Some((old_sort_key, awaited_action.sort_key()));
+            }
             awaited_action.reconcile_spot_join(action_info) == SpotJoinReconciliation::Restricted
         });
+        if let Some((old_sort_key, new_sort_key)) = moved {
+            self.sorted_action_info_hash_keys.requeue_with_sort_key(
+                operation_id,
+                old_sort_key,
+                new_sort_key,
+            )?;
+        }
         let subscription = tx.subscribe();
 
         self.client_operation_to_awaited_action

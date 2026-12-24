@@ -16,7 +16,7 @@ use core::ops::Bound;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::string::ToString;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::SystemTime;
 
 use async_lock::Mutex;
@@ -588,6 +588,10 @@ where
     /// update, regardless of worker keepalive status. `Duration::ZERO` disables.
     max_executing_timeout: Duration,
 
+    /// How long a queued action can be passed over for newer higher-priority
+    /// ones. Unset never limits it.
+    max_priority_bypass: OnceLock<Duration>,
+
     // A lock to ensure only one timeout operation is running at a time
     // on this service.
     timeout_operation_mux: Mutex<()>,
@@ -637,11 +641,23 @@ where
             no_event_action_timeout,
             client_action_timeout,
             max_executing_timeout,
+            max_priority_bypass: OnceLock::new(),
             timeout_operation_mux: Mutex::new(()),
             weak_self: weak_self.clone(),
             now_fn,
             worker_registry,
         })
+    }
+
+    /// Bounds how long priority order can pass a queued action over. Once it
+    /// has waited `bound` it is listed ahead of everything that has not,
+    /// oldest first. Zero leaves strict priority order. Only the first call
+    /// takes effect.
+    pub fn set_max_priority_bypass(&self, bound: Duration) {
+        if !bound.is_zero() {
+            // A second caller does not get to change a live queue's order.
+            let _already_set = self.max_priority_bypass.set(bound);
+        }
     }
 
     /// Retires queued actions whose client has stopped listening.
@@ -1877,6 +1893,18 @@ where
             filter.order_by_priority_direction,
             Some(OrderDirection::Desc)
         );
+        // Actions queued at or before this have waited out the priority bound.
+        // Decided per listing, so the stored sort keys never need rewriting.
+        let overdue_cutoff = self
+            .max_priority_bypass
+            .get()
+            .filter(|_| {
+                desc && matches!(
+                    sorted_awaited_action_state,
+                    SortedAwaitedActionState::Queued
+                )
+            })
+            .and_then(|bound| (self.now_fn)().now().checked_sub(*bound));
         let stream = self
             .action_db
             .get_range_of_actions(
@@ -1894,19 +1922,32 @@ where
             .try_filter_map(move |(subscriber, awaited_action)| {
                 let filter = filter.clone();
                 async move {
+                    let queued_at = awaited_action.action_info().insert_timestamp;
                     Ok(self
                         .apply_filter_predicate(&awaited_action, &subscriber, &filter)
                         .await
-                        .then_some(subscriber))
+                        .then_some((subscriber, queued_at)))
                 }
-            })
-            .map(move |result| -> Box<dyn ActionStateResult> {
-                result.map_or_else(
-                    |e| -> Box<dyn ActionStateResult> { Box::new(ErrorActionStateResult(e)) },
-                    |v| -> Box<dyn ActionStateResult> { to_action_state_result(v) },
-                )
             });
-        Ok(Box::pin(stream))
+        let to_result = move |result: Result<(T::Subscriber, SystemTime), Error>| -> Box<
+            dyn ActionStateResult,
+        > {
+            result.map_or_else(
+                |e| -> Box<dyn ActionStateResult> { Box::new(ErrorActionStateResult(e)) },
+                |(v, _)| -> Box<dyn ActionStateResult> { to_action_state_result(v) },
+            )
+        };
+        let Some(cutoff) = overdue_cutoff else {
+            return Ok(Box::pin(stream.map(to_result)));
+        };
+        let mut listed: Vec<_> = stream.collect().await;
+        // Stable, so everything still within the bound keeps the database's
+        // priority-then-age order behind the overdue actions.
+        listed.sort_by_key(|result| match result {
+            Ok((_, queued_at)) if *queued_at <= cutoff => (false, Some(*queued_at)),
+            _ => (true, None),
+        });
+        Ok(Box::pin(stream::iter(listed.into_iter().map(to_result))))
     }
 }
 
