@@ -23,8 +23,6 @@ use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime};
 
-#[cfg(unix)]
-use async_lock::Mutex;
 use async_lock::RwLock;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -1074,6 +1072,82 @@ impl TestBarrier {
     }
 }
 
+#[derive(Debug)]
+struct BlockingBarrierState {
+    held: bool,
+    waiting_count: usize,
+}
+
+#[derive(Debug)]
+struct BlockingTestBarrier {
+    held_fast: AtomicBool,
+    state: std::sync::Mutex<BlockingBarrierState>,
+    cvar: std::sync::Condvar,
+    waiting: watch::Sender<usize>,
+}
+
+impl BlockingTestBarrier {
+    fn new() -> Self {
+        let (waiting, _) = watch::channel(0);
+        Self {
+            held_fast: AtomicBool::new(false),
+            state: std::sync::Mutex::new(BlockingBarrierState {
+                held: false,
+                waiting_count: 0,
+            }),
+            cvar: std::sync::Condvar::new(),
+            waiting,
+        }
+    }
+
+    fn hold(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.held = true;
+        self.held_fast.store(true, Ordering::Release);
+    }
+
+    fn release(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.held = false;
+        self.held_fast.store(false, Ordering::Release);
+        self.cvar.notify_all();
+    }
+
+    fn wait_if_held_blocking(&self) {
+        if !self.held_fast.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.held {
+            return;
+        }
+        guard.waiting_count += 1;
+        self.waiting.send_replace(guard.waiting_count);
+        while guard.held {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.waiting_count -= 1;
+        self.waiting.send_replace(guard.waiting_count);
+    }
+
+    async fn wait_until_waiting(&self) {
+        let mut rx = self.waiting.subscribe();
+        drop(rx.wait_for(|count| *count > 0).await);
+    }
+}
+
 /// Test-only barriers and knobs for deterministic startup interleavings.
 /// Production construction uses [`FilesystemStoreTestHooks::default`].
 #[derive(Clone, Debug)]
@@ -1096,6 +1170,12 @@ pub struct FilesystemStoreTestHooks {
     readdir_chunk: Arc<AtomicU64>,
     hydration_insert_chunk: Arc<AtomicU64>,
     fail_cold_scan_readdir: Arc<AtomicU64>,
+    executable_variant_before_resolve: Arc<TestBarrier>,
+    executable_variant_after_copy: Arc<BlockingTestBarrier>,
+    fail_executable_variant_after_copy: Arc<AtomicU64>,
+    executable_lock_entering: Arc<AtomicU64>,
+    executable_lock_acquired: Arc<AtomicU64>,
+    executable_variant_copies: Arc<AtomicU64>,
 }
 
 impl Default for FilesystemStoreTestHooks {
@@ -1119,6 +1199,12 @@ impl Default for FilesystemStoreTestHooks {
             readdir_chunk: Arc::new(AtomicU64::new(0)),
             hydration_insert_chunk: Arc::new(AtomicU64::new(0)),
             fail_cold_scan_readdir: Arc::new(AtomicU64::new(0)),
+            executable_variant_before_resolve: Arc::new(TestBarrier::new()),
+            executable_variant_after_copy: Arc::new(BlockingTestBarrier::new()),
+            fail_executable_variant_after_copy: Arc::new(AtomicU64::new(0)),
+            executable_lock_entering: Arc::new(AtomicU64::new(0)),
+            executable_lock_acquired: Arc::new(AtomicU64::new(0)),
+            executable_variant_copies: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1312,6 +1398,86 @@ impl FilesystemStoreTestHooks {
 
     pub fn fail_next_cold_scan_readdirs(&self, count: u64) {
         self.fail_cold_scan_readdir.store(count, Ordering::Release);
+    }
+
+    pub fn hold_executable_variant_before_resolve(&self) {
+        self.executable_variant_before_resolve.hold();
+    }
+
+    pub fn release_executable_variant_before_resolve(&self) {
+        self.executable_variant_before_resolve.release();
+    }
+
+    pub async fn wait_until_executable_variant_before_resolve_paused(&self) {
+        self.executable_variant_before_resolve
+            .wait_until_waiting()
+            .await;
+    }
+
+    pub fn hold_executable_variant_after_copy(&self) {
+        self.executable_variant_after_copy.hold();
+    }
+
+    pub fn release_executable_variant_after_copy(&self) {
+        self.executable_variant_after_copy.release();
+    }
+
+    pub async fn wait_until_executable_variant_after_copy_paused(&self) {
+        self.executable_variant_after_copy
+            .wait_until_waiting()
+            .await;
+    }
+
+    pub fn fail_next_executable_variant_copies(&self, count: u64) {
+        self.fail_executable_variant_after_copy
+            .store(count, Ordering::Release);
+    }
+
+    pub fn executable_lock_entering_count(&self) -> u64 {
+        self.executable_lock_entering.load(Ordering::Acquire)
+    }
+
+    pub fn executable_lock_acquired_count(&self) -> u64 {
+        self.executable_lock_acquired.load(Ordering::Acquire)
+    }
+
+    pub fn executable_variant_copy_count(&self) -> u64 {
+        self.executable_variant_copies.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    fn note_executable_lock_entering(&self) {
+        self.executable_lock_entering.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(unix)]
+    fn note_executable_lock_acquired(&self) {
+        self.executable_lock_acquired.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(unix)]
+    fn note_executable_variant_copy(&self) {
+        self.executable_variant_copies
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(unix)]
+    fn consume_executable_variant_after_copy_failure(&self) -> bool {
+        let mut remaining = self
+            .fail_executable_variant_after_copy
+            .load(Ordering::Acquire);
+        while remaining > 0 {
+            match self.fail_executable_variant_after_copy.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        false
     }
 
     fn cold_scan_readdir_chunk(&self) -> usize {
@@ -2568,6 +2734,114 @@ impl RemoveItemCallback for ExecutableVariantRemover {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+struct ExecutableLockEntry {
+    mutex: Arc<TokioMutex<()>>,
+    claimants: usize,
+}
+
+#[cfg(unix)]
+type ExecutableLockMap = Arc<parking_lot::Mutex<HashMap<DigestInfo, ExecutableLockEntry>>>;
+
+#[cfg(unix)]
+fn release_executable_lock_claimant(
+    map: &mut HashMap<DigestInfo, ExecutableLockEntry>,
+    digest: DigestInfo,
+) {
+    if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(digest) {
+        entry.get_mut().claimants -= 1;
+        if entry.get().claimants == 0 {
+            entry.remove();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct ExecutableLockHandle {
+    locks: ExecutableLockMap,
+    digest: DigestInfo,
+    mutex: Arc<TokioMutex<()>>,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl ExecutableLockHandle {
+    fn acquire_from(locks: &ExecutableLockMap, digest: DigestInfo) -> Self {
+        let mut map = locks.lock();
+        let entry = map.entry(digest).or_insert_with(|| ExecutableLockEntry {
+            mutex: Arc::new(TokioMutex::new(())),
+            claimants: 0,
+        });
+        entry.claimants += 1;
+        let mutex = entry.mutex.clone();
+        drop(map);
+        Self {
+            locks: locks.clone(),
+            digest,
+            mutex,
+            active: true,
+        }
+    }
+
+    async fn lock(mut self) -> ExecutableLockGuard {
+        let guard = self.mutex.clone().lock_owned().await;
+        self.active = false;
+        ExecutableLockGuard {
+            locks: self.locks.clone(),
+            digest: self.digest,
+            guard: Some(guard),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ExecutableLockHandle {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut map = self.locks.lock();
+        release_executable_lock_claimant(&mut map, self.digest);
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct ExecutableLockGuard {
+    locks: ExecutableLockMap,
+    digest: DigestInfo,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for ExecutableLockGuard {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock();
+        drop(self.guard.take());
+        release_executable_lock_claimant(&mut map, self.digest);
+    }
+}
+
+#[cfg(unix)]
+struct RemoveTempOnFail<'a>(&'a OsStr);
+
+#[cfg(unix)]
+impl Drop for RemoveTempOnFail<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                temp_path = ?self.0,
+                ?err,
+                "Failed to remove partial executable-variant temp file"
+            );
+        }
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     #[metric]
@@ -2625,10 +2899,10 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     flush_coalescer: Option<Arc<FlushCoalescer>>,
     /// Per-digest single-flight locks guarding creation of the executable
     /// variant in `{content_path}.exec`, so each variant's writable fd is
-    /// opened exactly once. The outer lock is sync and only ever held to
-    /// get/insert/remove the per-digest async lock — never across I/O.
+    /// opened at most once at a time and an entry lives in the map for as long
+    /// as any caller or in-flight blocking copy still claims that digest.
     #[cfg(unix)]
-    executable_locks: std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>,
+    executable_locks: ExecutableLockMap,
     /// False when the startup wipe could not safely remove old executable
     /// variants from a read-only filesystem. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
@@ -2939,7 +3213,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             #[cfg(target_os = "macos")]
             flush_coalescer,
             #[cfg(unix)]
-            executable_locks: std::sync::Mutex::new(HashMap::new()),
+            executable_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             #[cfg(unix)]
             executable_variants_enabled,
         });
@@ -3709,29 +3983,22 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             return Ok(variant_path);
         }
 
-        // Single-flight: exactly one task ever opens a writable fd for this
-        // variant. Without this, a cold-cache burst of concurrent actions
-        // would each open a writer for the same executable — the very window
-        // ETXTBSY exploits.
-        let lock = {
-            let mut locks = self
-                .executable_locks
-                .lock()
-                .expect("executable_locks poisoned");
-            locks
-                .entry(*digest)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().await;
+        // Single-flight: at most one task ever opens a writable fd for this
+        // variant, and the map entry remains bound to the same mutex until the
+        // last waiter and any detached blocking copy have finished.
+        let lock_handle = ExecutableLockHandle::acquire_from(&self.executable_locks, *digest);
+        self.test_hooks.note_executable_lock_entering();
+        let lock_guard = lock_handle.lock().await;
+        self.test_hooks.note_executable_lock_acquired();
 
         // Re-check: another task may have constructed it while we waited.
         if fs::metadata(&variant_path).await.is_ok() {
-            self.forget_executable_lock(digest);
             return Ok(variant_path);
         }
 
-        let result = self.create_executable_variant(digest, &variant_path).await;
+        let result = self
+            .create_executable_variant(digest, &variant_path, lock_guard)
+            .await;
 
         // The digest may have been evicted mid-copy: its eviction callback ran
         // before the rename published the variant, so nothing owns the file
@@ -3750,9 +4017,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             );
         }
 
-        // Drop the per-digest lock entry regardless of outcome so the map
-        // cannot grow unbounded; a concurrent waiter already cloned the Arc.
-        self.forget_executable_lock(digest);
         result.map(|()| variant_path)
     }
 
@@ -3769,22 +4033,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
-    #[cfg(unix)]
-    fn forget_executable_lock(&self, digest: &DigestInfo) {
-        self.executable_locks
-            .lock()
-            .expect("executable_locks poisoned")
-            .remove(digest);
-    }
-
-    /// Materializes the 0o555 executable variant for `digest`. Must be called
-    /// under the per-digest single-flight guard.
+    /// Materializes the 0o555 executable variant for `digest`. Moves
+    /// `lock_guard` into the blocking copy task so an in-progress copy retains
+    /// its exclusive claim until completion (and any failed `.tmp` cleanup)
+    /// even if the async caller is cancelled.
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
         digest: &DigestInfo,
         variant_path: &OsStr,
+        lock_guard: ExecutableLockGuard,
     ) -> Result<(), Error> {
+        self.test_hooks
+            .executable_variant_before_resolve
+            .wait_if_held()
+            .await;
         // Resolve the on-disk CAS blob (0o444) to copy from. Must be present in
         // this tier; callers populate the fast store first.
         let file_entry = self
@@ -3799,68 +4062,88 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let mut temp_owned = variant_path.to_os_string();
         temp_owned.push(".tmp");
         let rename_fn = self.rename_fn;
+        let test_hooks = self.test_hooks.clone();
 
         // All of this is blocking std::fs; run it off the async runtime. The
         // writable fd opened by `copy` is fully closed before the `rename`
         // publishes the inode, so no reachable hardlink of the variant ever has
-        // an open writer.
-        let result = spawn_blocking!(
+        // an open writer. Moving `lock_guard` into this closure keeps the
+        // digest locked until the blocking copy either publishes `<variant>`
+        // or deletes its partial `<variant>.tmp`.
+        let (result, _lock_guard) = spawn_blocking!(
             "filesystem_store_executable_variant",
-            move || -> Result<(), Error> {
+            move || -> (Result<(), Error>, ExecutableLockGuard) {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::copy(&src_path, &temp_owned).map_err(|e| {
-                    // `NotFound` can also be the variant directory. Only a
-                    // source that is gone is a stale index entry, which the
-                    // caller drops and reports as a miss.
-                    let source_gone = e.kind() == std::io::ErrorKind::NotFound
-                        && matches!(std::fs::exists(&src_path), Ok(false));
-                    let code = if source_gone {
-                        Code::NotFound
-                    } else {
-                        Code::Internal
-                    };
-                    make_err!(code, "executable-variant copy failed: {e:?}")
-                })?;
-                std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
-                    .map_err(|e| {
+                let copy_result = (|| -> Result<(), Error> {
+                    let cleanup_temp = RemoveTempOnFail(temp_owned.as_os_str());
+                    test_hooks.note_executable_variant_copy();
+                    std::fs::copy(&src_path, &temp_owned).map_err(|e| {
+                        // `NotFound` can also be the variant directory. Only a
+                        // source that is gone is a stale index entry, which the
+                        // caller drops and reports as a miss.
+                        let source_gone = e.kind() == std::io::ErrorKind::NotFound
+                            && matches!(std::fs::exists(&src_path), Ok(false));
+                        let code = if source_gone {
+                            Code::NotFound
+                        } else {
+                            Code::Internal
+                        };
+                        make_err!(code, "executable-variant copy failed: {e:?}")
+                    })?;
+                    test_hooks
+                        .executable_variant_after_copy
+                        .wait_if_held_blocking();
+                    if test_hooks.consume_executable_variant_after_copy_failure() {
+                        return Err(make_err!(
+                            Code::Internal,
+                            "Injected executable-variant partway copy failure"
+                        ));
+                    }
+                    std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
+                        .map_err(|e| {
                         make_err!(
                             Code::Internal,
                             "executable-variant chmod 0o555 failed: {e:?}"
                         )
                     })?;
-                // Belt-and-suspenders flush before publish. The `.exec`
-                // directory is cleared before executable variants are enabled,
-                // so durability is not needed across process restarts. The
-                // flush still ensures a published variant is complete for the
-                // current process. Non-macOS keeps the prior `sync_all`
-                // behavior; macOS uses plain `fsync(2)` (data handed to the
-                // device, no multi-ms `F_FULLFSYNC` device-cache drain), which
-                // covers kernel panics — the next writable startup wipe covers
-                // power loss.
-                let f = std::fs::File::open(&temp_owned)
-                    .map_err(|e| make_err!(Code::Internal, "executable-variant reopen: {e:?}"))?;
-                #[cfg(target_os = "macos")]
-                let flush_result = {
-                    use std::os::fd::AsRawFd;
-                    loop {
-                        if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
-                            break Ok(());
+                    // Belt-and-suspenders flush before publish. The `.exec`
+                    // directory is cleared before executable variants are enabled,
+                    // so durability is not needed across process restarts. The
+                    // flush still ensures a published variant is complete for the
+                    // current process. Non-macOS keeps the prior `sync_all`
+                    // behavior; macOS uses plain `fsync(2)` (data handed to the
+                    // device, no multi-ms `F_FULLFSYNC` device-cache drain), which
+                    // covers kernel panics — the next writable startup wipe covers
+                    // power loss.
+                    let f = std::fs::File::open(&temp_owned).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant reopen: {e:?}")
+                    })?;
+                    #[cfg(target_os = "macos")]
+                    let flush_result = {
+                        use std::os::fd::AsRawFd;
+                        loop {
+                            if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+                                break Ok(());
+                            }
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() != std::io::ErrorKind::Interrupted {
+                                break Err(err);
+                            }
                         }
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::Interrupted {
-                            break Err(err);
-                        }
-                    }
-                };
-                #[cfg(not(target_os = "macos"))]
-                let flush_result = f.sync_all();
-                flush_result
-                    .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
-                drop(f);
-                rename_fn(temp_owned.as_os_str(), variant_owned.as_os_str()).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
-                })?;
-                Ok(())
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let flush_result = f.sync_all();
+                    flush_result.map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant fsync: {e:?}")
+                    })?;
+                    drop(f);
+                    rename_fn(temp_owned.as_os_str(), variant_owned.as_os_str()).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
+                    })?;
+                    core::mem::forget(cleanup_temp);
+                    Ok(())
+                })();
+                (copy_result, lock_guard)
             }
         )
         .await
@@ -4212,6 +4495,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.flush_coalescer
             .as_ref()
             .map(|coalescer| coalescer.full_flush_count.load(Ordering::Relaxed))
+    }
+
+    #[cfg(unix)]
+    pub fn executable_lock_count_for_test(&self) -> usize {
+        self.executable_locks.lock().len()
     }
 
     // Separated out so tests can use this
