@@ -249,7 +249,7 @@ pub fn record_shutdown_step(step: &str, details: &str) {
         Ok(stalled) if stalled == step
     ) {
         eprintln!("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER step={step}");
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(Duration::from_mins(1));
     }
 }
 
