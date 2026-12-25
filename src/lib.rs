@@ -20,7 +20,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -242,13 +242,15 @@ pub fn record_shutdown_step(step: &str, details: &str) {
     } else {
         format!(" {details}")
     };
-    eprintln!("NATIVELINK_SHUTDOWN_STEP step={step}{details}");
+    let line = format!("NATIVELINK_SHUTDOWN_STEP step={step}{details}\n");
+    drop(std::io::stderr().lock().write_all(line.as_bytes()));
     warn!("nativelink shutdown step {step}{details}");
     if matches!(
         std::env::var("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER"),
         Ok(stalled) if stalled == step
     ) {
-        eprintln!("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER step={step}");
+        let stall_line = format!("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER step={step}\n");
+        drop(std::io::stderr().lock().write_all(stall_line.as_bytes()));
         std::thread::sleep(Duration::from_mins(1));
     }
 }

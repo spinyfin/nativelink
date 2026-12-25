@@ -178,13 +178,6 @@ struct StallReport {
 }
 
 fn host_load_average() -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(loadavg) = fs::read_to_string("/proc/loadavg") {
-        let values = loadavg.split_whitespace().take(3).collect::<Vec<_>>();
-        if values.len() == 3 {
-            return values.join(",");
-        }
-    }
     let mut averages = [0_f64; 3];
     // Safety: `getloadavg` writes at most `nelem` doubles to the pointer.
     let count = unsafe { getloadavg(averages.as_mut_ptr(), 3) };
@@ -193,6 +186,11 @@ fn host_load_average() -> String {
     } else {
         "unavailable".to_string()
     }
+}
+
+fn host_cpu_count() -> String {
+    thread::available_parallelism()
+        .map_or_else(|_| "unavailable".to_string(), |count| count.to_string())
 }
 
 unsafe extern "C" {
@@ -221,9 +219,10 @@ fn stall_report(hub: &Hub, signal_at: Instant) -> StallReport {
         format!(" last_shutdown_step_details={last_step_details}")
     };
     let marker = format!(
-        "NATIVELINK_STARTUP_SHUTDOWN_STALL elapsed_ms={} load_average={} last_shutdown_step={last_step}{detail_field}",
+        "NATIVELINK_STARTUP_SHUTDOWN_STALL elapsed_ms={} load_average={} cpus={} last_shutdown_step={last_step}{detail_field}",
         signal_at.elapsed().as_millis(),
         host_load_average(),
+        host_cpu_count(),
     );
     let logs = format!("hub log ({}):\n{logs}", hub.log_path.display());
     StallReport { marker, logs }
@@ -418,7 +417,6 @@ fn startup_shutdown_stall_reports_last_step_and_hub_log() {
     let signal_at = send_sigterm(&hub.child);
     let report = match wait_exit_result(&mut hub, Duration::from_secs(2), signal_at) {
         Ok(status) => {
-            kill_hub(&mut hub);
             panic!(
                 "stalled hub unexpectedly exited: {status:?}; logs:\n{}",
                 snapshot_logs(&hub)
@@ -439,6 +437,7 @@ fn startup_shutdown_stall_reports_last_step_and_hub_log() {
     );
     assert!(report.marker.contains("elapsed_ms="), "{}", report.marker);
     assert!(report.marker.contains("load_average="), "{}", report.marker);
+    assert!(report.marker.contains("cpus="), "{}", report.marker);
     assert!(
         report
             .marker
@@ -467,5 +466,4 @@ fn startup_shutdown_stall_reports_last_step_and_hub_log() {
         "{}",
         report.logs
     );
-    kill_hub(&mut hub);
 }
