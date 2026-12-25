@@ -206,6 +206,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); 143 }
             _ = sigint.recv() => { warn!("Process terminated via SIGINT, draining; send it again to exit at once"); 130 }
         };
+        nativelink::record_shutdown_step("signal_received", &format!("exit_code={exit_code}"));
         tokio::spawn(async move {
             sigint.recv().await;
             eprintln!("User terminated process via second SIGINT");
@@ -215,10 +216,15 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let was_running = scheduler_shutdown_rx
             .await
             .expect("Failed to receive scheduler shutdown");
+        nativelink::record_shutdown_step(
+            "scheduler_reply_received",
+            &format!("was_running={was_running}"),
+        );
         if was_running {
             let () = shutdown_guard.wait_for(Priority::P0).await;
         }
         warn!("Successfully shut down nativelink.");
+        nativelink::record_shutdown_step("exiting", &format!("exit_code={exit_code}"));
         std::process::exit(exit_code);
     });
 

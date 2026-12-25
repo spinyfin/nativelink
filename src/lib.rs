@@ -20,7 +20,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -228,6 +228,33 @@ fn signal_test_startup_ready() {
     }
 }
 
+/// Emits one stable shutdown-step marker on stderr, plus a human-readable
+/// tracing line. The stderr line is unbuffered so a process-level timeout can
+/// report the last step reached even when tracing is filtered or buffered.
+///
+/// `NATIVELINK_TEST_SHUTDOWN_STALL_AFTER` is a test-only hook: when it names
+/// `step`, the caller blocks here after recording it, which lets the signal
+/// test verify that a timeout names the stalled step. Unset in production.
+#[doc(hidden)]
+pub fn record_shutdown_step(step: &str, details: &str) {
+    let details = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" {details}")
+    };
+    let line = format!("NATIVELINK_SHUTDOWN_STEP step={step}{details}\n");
+    drop(std::io::stderr().lock().write_all(line.as_bytes()));
+    warn!("nativelink shutdown step {step}{details}");
+    if matches!(
+        std::env::var("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER"),
+        Ok(stalled) if stalled == step
+    ) {
+        let stall_line = format!("NATIVELINK_TEST_SHUTDOWN_STALL_AFTER step={step}\n");
+        drop(std::io::stderr().lock().write_all(stall_line.as_bytes()));
+        std::thread::sleep(Duration::from_mins(1));
+    }
+}
+
 async fn drain_server(
     mut server_shutdown_rx: broadcast::Receiver<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<bool>,
@@ -235,23 +262,40 @@ async fn drain_server(
     worker_schedulers_for_shutdown: Arc<AsyncMutex<Option<WorkerSchedulerMap>>>,
     store_manager: Arc<StoreManager>,
 ) {
-    if let Ok(mut shutdown_guard) = server_shutdown_rx.recv().await {
-        let was_running = lifecycle.swap(2, Ordering::SeqCst) == 1;
-        let _ = scheduler_shutdown_tx.send(was_running);
-        if !was_running {
-            return;
-        }
-        // Workers retain LeastImportant guards through output upload.
-        // Wait before stopping their scheduler or freezing their stores.
-        shutdown_guard.wait_for(Priority::P1).await;
-        let worker_schedulers = worker_schedulers_for_shutdown.lock().await.clone();
-        if let Some(worker_schedulers) = worker_schedulers {
-            for (_name, scheduler) in worker_schedulers {
-                scheduler.shutdown(shutdown_guard.clone()).await;
+    match server_shutdown_rx.recv().await {
+        Ok(mut shutdown_guard) => {
+            let was_running = lifecycle.swap(2, Ordering::SeqCst) == 1;
+            record_shutdown_step(
+                "startup_shutdown_received",
+                &format!("was_running={was_running}"),
+            );
+            let _ = scheduler_shutdown_tx.send(was_running);
+            record_shutdown_step(
+                "scheduler_reply_sent",
+                &format!("was_running={was_running}"),
+            );
+            if !was_running {
+                return;
             }
+            // Workers retain LeastImportant guards through output upload.
+            // Wait before stopping their scheduler or freezing their stores.
+            shutdown_guard.wait_for(Priority::P1).await;
+            record_shutdown_step("priority_drain_complete", "");
+            let worker_schedulers = worker_schedulers_for_shutdown.lock().await.clone();
+            if let Some(worker_schedulers) = worker_schedulers {
+                for (_name, scheduler) in worker_schedulers {
+                    scheduler.shutdown(shutdown_guard.clone()).await;
+                }
+            }
+            record_shutdown_step("store_shutdown_started", "");
+            store_manager.shutdown().await;
+            record_shutdown_step("store_shutdown_finished", "");
+            drop(shutdown_guard);
+            record_shutdown_step("startup_drain_complete", "");
         }
-        store_manager.shutdown().await;
-        drop(shutdown_guard);
+        Err(err) => {
+            record_shutdown_step("startup_shutdown_receive_failed", &format!("error={err}"));
+        }
     }
 }
 
