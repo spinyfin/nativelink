@@ -26,6 +26,9 @@ use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_util::common::fs::set_open_file_limit;
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
+use nativelink_util::required_volume::{
+    REQUIRED_VOLUME_CHECK_DEADLINE, SystemMounts, check_required_volume,
+};
 #[cfg(target_family = "unix")]
 use nativelink_util::shutdown_guard::Priority;
 use nativelink_util::shutdown_guard::ShutdownGuard;
@@ -38,9 +41,9 @@ use tokio::select;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot::Sender;
 use tokio::sync::{broadcast, oneshot};
-use tracing::trace_span;
 #[cfg(target_family = "unix")]
 use tracing::warn;
+use tracing::{error, trace_span};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -143,6 +146,24 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
 
     let mut cfg = get_config(&args)?;
+
+    // Nothing may create a store or work directory, or register a worker,
+    // before this passes. It also runs before the signal handlers are
+    // installed, so a SIGTERM still ends a process waiting on a stalled drive.
+    if let Some(required_volume) = &cfg.required_volume {
+        #[expect(clippy::disallowed_methods, reason = "startup check on main runtime")]
+        let checked = runtime.block_on(check_required_volume(
+            required_volume,
+            SystemMounts,
+            REQUIRED_VOLUME_CHECK_DEADLINE,
+        ));
+        if let Err(refusal) = checked {
+            error!("Refusing to start: {refusal}");
+            // Not a return: dropping the runtime would wait for a thread that
+            // a stalled drive is still blocking.
+            std::process::exit(1);
+        }
+    }
 
     let global_cfg = if let Some(global_cfg) = &mut cfg.global {
         if global_cfg.max_open_files == 0 {
