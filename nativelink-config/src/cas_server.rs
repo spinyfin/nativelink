@@ -2024,6 +2024,42 @@ pub struct CasConfig {
 
     /// Any global configurations that apply to all modules live here.
     pub global: Option<GlobalConfig>,
+
+    /// An external volume this process must have before it starts. When set,
+    /// it is checked after the config is parsed and before any store or worker
+    /// directory is created or a worker registers. The process logs the path
+    /// and reason and exits with status 1 if the check fails or does not finish
+    /// within 60 seconds. It never creates the mount point or the data path,
+    /// so a service manager that restarts the process accepts a volume that
+    /// mounts late. Store and work directory paths are not checked: configure
+    /// them under the data path.
+    ///
+    /// Default: no check.
+    pub required_volume: Option<RequiredVolumeConfig>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct RequiredVolumeConfig {
+    /// Absolute path of the volume's mount point, for example
+    /// `/Volumes/build-storage`. It must be a real directory, not a symlink,
+    /// with a volume mounted on it that is separate from the internal disk:
+    /// on macOS a volume outside the disk (APFS container) that holds `/`, on
+    /// other Unix systems a device other than those of `/` and of the parent
+    /// directory. Not supported on Windows. Environment variables are
+    /// expanded.
+    #[serde(deserialize_with = "convert_string_with_shellexpand")]
+    pub mount_point: String,
+
+    /// Directory on the volume that holds the data. It must already exist, be
+    /// the mount point or below it on the same volume with no symlinks in
+    /// between, and accept writing, syncing and deleting a small probe file.
+    /// Environment variables are expanded.
+    ///
+    /// Default: `mount_point`
+    #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
+    pub data_path: Option<String>,
 }
 
 impl CasConfig {

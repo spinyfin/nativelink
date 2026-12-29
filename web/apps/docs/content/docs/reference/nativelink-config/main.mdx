@@ -27,6 +27,7 @@ The root object (`CasConfig`) accepts the following fields:
 | `servers` | array of [ServerConfig](#serverconfig) | Yes | Servers to setup for this process. |
 | `experimental_origin_events` | [OriginEventsSpec](#origineventsspec) | — | Experimental - Origin events configuration. This is the service that will collect and publish nativelink events to a store for processing by an external service. |
 | `global` | [GlobalConfig](#globalconfig) | — | Any global configurations that apply to all modules live here. |
+| `required_volume` | [RequiredVolumeConfig](#requiredvolumeconfig) | — | An external volume this process must have before it starts. When set, it is checked after the config is parsed and before any store or worker directory is created or a worker registers. The process logs the path and reason and exits with status 1 if the check fails or does not finish within 60 seconds. It never creates the mount point or the data path, so a service manager that restarts the process accepts a volume that mounts late. Store and work directory paths are not checked: configure them under the data path. Default: no check. |
 
 ## Configuration types
 
@@ -796,6 +797,13 @@ Plus exactly one of the following variants (the key selects the variant):
 | `max_open_files` | integer (uint) | Yes | 24576 (= 24 * 1024) | Maximum number of open files that can be opened at one time. This value is not strictly enforced, it is a best effort. Some internal libraries open files or read metadata from a files which do not obey this limit, however the vast majority of cases will have this limit be honored. This value must be larger than `ulimit -n` to have any effect. Any network open file descriptors is not counted in this limit, but is counted in the kernel limit. It is a good idea to set a very large `ulimit -n`. Note: This value must be greater than 10. |
 | `default_digest_hash_function` | [ConfigDigestHashFunction](#configdigesthashfunction) | — | `ConfigDigestHashFunction::sha256` | Default hash function to use while uploading blobs to the CAS when not set by client. |
 | `default_digest_size_health_check` | integer (uint) | — | 1024*1024 (1MiB) | Default digest size to use for health check when running diagnostics checks. Health checks are expected to use this size for filling a buffer that is used for creation of digest. |
+
+## RequiredVolumeConfig
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `mount_point` | string | Yes | — | Absolute path of the volume's mount point, for example `/Volumes/build-storage`. It must be a real directory, not a symlink, with a volume mounted on it that is separate from the internal disk: on macOS a volume outside the disk (APFS container) that holds `/`, on other Unix systems a device other than those of `/` and of the parent directory. Not supported on Windows. Environment variables are expanded. |
+| `data_path` | string | — | `mount_point` | Directory on the volume that holds the data. It must already exist, be the mount point or below it on the same volume with no symlinks in between, and accept writing, syncing and deleting a small probe file. Environment variables are expanded. |
 
 ## CacheMetricsSpec
 

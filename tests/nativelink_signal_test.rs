@@ -21,6 +21,8 @@
 
 #![cfg(unix)]
 
+mod process_support;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -28,28 +30,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{fs, thread};
 
-fn nativelink_bin() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Ok(path) = env::var("NATIVELINK_BIN") {
-        let cwd = env::current_dir().expect("cwd");
-        candidates.push(cwd.join(&path));
-        candidates.push(PathBuf::from(&path));
-    }
-    if let Ok(path) = env::var("CARGO_BIN_EXE_nativelink") {
-        candidates.push(PathBuf::from(path));
-    }
-    candidates.push(env::current_dir().expect("cwd").join("nativelink"));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("nativelink binary not found"))
-}
-
-fn test_tmpdir() -> PathBuf {
-    env::var("TEST_TMPDIR").map_or_else(|_| env::temp_dir(), PathBuf::from)
-}
+use process_support::{nativelink_bin, test_tmpdir};
 
 fn ephemeral_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");

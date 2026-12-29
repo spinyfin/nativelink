@@ -73,6 +73,8 @@ if [[ "$platform" == linux ]]; then
     //nativelink-service:integration_tests/spot_spillover_execution_test_test
     //nativelink-store:integration_tests/filesystem_store_startup_test_test
     //:nativelink_signal_test
+    //:nativelink_required_volume_test
+    //nativelink-util:integration_tests/required_volume_test_test
   )
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} "${tests[@]}"
   # The release gates worker staging/recovery separately on Linux because
@@ -83,6 +85,7 @@ if [[ "$platform" == linux ]]; then
 else
   bazel "${startup[@]}" test "${flags[@]}" ${cache[@]+"${cache[@]}"} \
     //:nativelink_test //:nativelink_signal_test \
+    //:nativelink_required_volume_test \
     //nativelink-config:integration_tests/json5_test_test \
     //nativelink-scheduler:integration_tests/redis_store_awaited_action_db_test_test \
     //nativelink-scheduler:integration_tests/spot_spillover_test_test \
